@@ -94,7 +94,7 @@ For a repository whose committed code and installed dependencies you trust, run 
 ./start-macos.command baseline /path/to/python-repo python-test
 ```
 
-The baseline runs the requested existing command as your local user with a reduced environment and a temporary home. It is not a security sandbox. Model-proposed patches continue to require the separate Docker verifier for executable checks. A snapshot borrows local Git objects but does not inherit remotes. Referenced commits that are absent locally will remain unavailable.
+The baseline runs the requested existing command as your local user with a reduced environment and a temporary home. To check a model-proposed patch, configure Docker or the restricted macOS verifier. A snapshot borrows local Git objects without inheriting remotes. Keep every referenced commit available locally.
 
 For typical changes, use a workflow and pin files to the top of model context:
 
