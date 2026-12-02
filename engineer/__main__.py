@@ -1,0 +1,325 @@
+import argparse
+import json
+import os
+from pathlib import Path
+import platform
+import shutil
+import sys
+import time
+import zipfile
+
+from . import activity, assistant, evaluate, macos, memory, models, portable, repo, worker, workflows
+from .store import Store, WorkerBusy, home
+
+
+def parser():
+    cli = argparse.ArgumentParser(description="Local engineering tasks and portable checkpoints")
+    sub = cli.add_subparsers(dest="command", required=True)
+    sub.add_parser("doctor")
+    sub.add_parser("activity", help="Show the Mini’s current activity")
+    sub.add_parser("dashboard", help="List configured projects and recent tasks for the Mini")
+    sub.add_parser("history", help="Show recent assistant conversations")
+    sub.add_parser("clear", help="Clear assistant conversation memory")
+    memory_folder = sub.add_parser("memory-folder", help="Show or configure a synced folder for assistant history")
+    memory_folder.add_argument("path", nargs="?", type=Path)
+    ask = sub.add_parser("ask", help="Ask how to use Engineer or start a local chat")
+    ask.add_argument("question", nargs="?")
+    ask.add_argument("--clipboard", action="store_true", help="Share copied text with this question")
+    ask.add_argument("--speak", action="store_true", help="Read the response out loud on macOS")
+    ask.add_argument("--model")
+    window = sub.add_parser("assistant", help="Open a Mac dialog for typing or dictation")
+    window.add_argument("--speak", action="store_true")
+    window.add_argument("--model")
+    smoke = sub.add_parser("model-smoke", help="Test local inference and JSON output")
+    smoke.add_argument("models", nargs="+")
+    bench = sub.add_parser("model-eval", help="Compare model patches on disposable Python and Node fixtures")
+    bench.add_argument("models", nargs="+")
+    bench.add_argument("--fixture", choices=[fixture["name"] for fixture in evaluate.FIXTURES])
+    brief = sub.add_parser("brief", help="Discover stack and check commands without inference")
+    brief.add_argument("directory", type=Path)
+    baseline = sub.add_parser("baseline", help="Run an existing check on a trusted committed repository")
+    baseline.add_argument("directory", type=Path)
+    baseline.add_argument("check")
+    baseline.add_argument("--reuse-deps", action="store_true",
+                          help="Copy installed node_modules into the temporary project")
+    register = sub.add_parser("register")
+    register.add_argument("name")
+    register.add_argument("directory", type=Path)
+    attach = sub.add_parser("attach", help="Add a Git project without replacing an existing configuration")
+    attach.add_argument("directory", type=Path)
+    register.add_argument("--check", action="append", default=[], help='JSON argv, e.g. \'["python","-m","unittest","discover"]\'')
+    engine = register.add_mutually_exclusive_group()
+    engine.add_argument("--image", help="Already installed Docker image")
+    engine.add_argument("--native-checks", action="store_true", help="Use the restricted macOS check runner")
+    queue = sub.add_parser("queue")
+    queue.add_argument("project")
+    queue.add_argument("objective")
+    queue.add_argument("--mode", choices=["edit", "inspect", "check", "manage"], default="edit")
+    queue.add_argument("--model")
+    queue.add_argument("--priority", type=int, default=0)
+    queue.add_argument("--depends")
+    queue.add_argument("--workflow", choices=workflows.OBJECTIVES)
+    queue.add_argument("--focus", action="append", default=[], metavar="PATH")
+    queue.add_argument("--recipe", help="Include a saved recipe in this task")
+    queue.add_argument("--run", action="store_true", help="Run this task after adding it to the queue")
+    observe = sub.add_parser("observe", help="Queue a read-only review when a registered Git HEAD changes")
+    observe.add_argument("project")
+    observe.add_argument("objective")
+    observe.add_argument("--watch", action="store_true")
+    observe.add_argument("--interval", type=int, default=30)
+    run = sub.add_parser("run")
+    run.add_argument("id", nargs="?")
+    run.add_argument("--drain", action="store_true")
+    run.add_argument("--watch", action="store_true", help="Wait for newly queued tasks")
+    for name in ("status", "review"):
+        command = sub.add_parser(name)
+        command.add_argument("id", nargs="?" if name == "status" else None)
+        if name == "review":
+            command.add_argument("--markdown", action="store_true")
+    recover = sub.add_parser("recover")
+    recover.add_argument("id")
+    recover.add_argument("--worker-stopped", action="store_true")
+    note = sub.add_parser("note")
+    note.add_argument("project")
+    note.add_argument("label")
+    note.add_argument("body", nargs="?")
+    save_recipe = sub.add_parser("save-recipe", help="Save instructions derived from a verified patch")
+    save_recipe.add_argument("id")
+    save_recipe.add_argument("name")
+    save_recipe.add_argument("instructions")
+    recipes = sub.add_parser("recipes", help="List saved engineering recipes")
+    recipes.add_argument("name", nargs="?")
+    checkpoint = sub.add_parser("checkpoint")
+    checkpoint.add_argument("archive", type=Path)
+    checkpoint.add_argument("--recipient", help="Encrypt an .age checkpoint to an age public key")
+    checkpoint.add_argument("--include-history", action="store_true",
+                            help="Include recent conversation memory in an encrypted checkpoint")
+    restore = sub.add_parser("restore")
+    restore.add_argument("archive", type=Path)
+    restore.add_argument("new_state_directory", type=Path)
+    restore.add_argument("--identity", type=Path, help="Read the age private key from this file")
+    model = sub.add_parser("copy-model")
+    model.add_argument("tag")
+    model.add_argument("destination", type=Path)
+    model.add_argument("--source", type=Path, default=Path(os.environ.get("OLLAMA_MODELS", Path.home() / ".ollama" / "models")))
+    install = sub.add_parser("install-usb")
+    install.add_argument("volume", type=Path)
+    install.add_argument("--model")
+    install.add_argument("--source", type=Path, default=model.get_default("source"))
+    verify = sub.add_parser("verify-usb", help="Check the toolkit files in a portable package")
+    verify.add_argument("directory", type=Path)
+    return cli
+
+
+def emit(item):
+    print(json.dumps(item, indent=2, ensure_ascii=True), flush=True)
+
+
+def doctor():
+    detail = {"platform": platform.platform(), "python": platform.python_version(),
+              "state": str(home()), "git": shutil.which("git"), "ollama": shutil.which("ollama"),
+              "docker": shutil.which("docker"), "age": shutil.which("age")}
+    try:
+        detail["local_models"] = list(models.installed())
+    except ValueError as exc:
+        detail["ollama_status"] = str(exc)
+    cached = Path(os.environ.get("OLLAMA_MODELS", Path.home() / ".ollama" / "models"))
+    registry = cached / "manifests" / "registry.ollama.ai"
+    detail["cached_model_tags"] = sorted(
+        f"{'' if rel.parts[0] == 'library' else rel.parts[0] + '/'}{rel.parts[1]}:{rel.parts[2]}"
+        for path in registry.glob("*/*/*") if path.is_file()
+        for rel in [path.relative_to(registry)]
+    )
+    emit(detail)
+
+
+def main():
+    args = parser().parse_args()
+    command = args.command
+    if command == "activity":
+        print(activity.current())
+        return 0
+    if command == "history":
+        emit(memory.snapshot())
+        return 0
+    if command == "clear":
+        memory.clear()
+        print("Conversation memory cleared.")
+        return 0
+    if command == "memory-folder":
+        print(memory.configure(args.path) if args.path else memory.folder())
+        return 0
+    if command == "ask":
+        assistant.terminal(args.question, clipboard=args.clipboard, read_aloud=args.speak, model=args.model)
+        return 0
+    if command == "assistant":
+        assistant.window(read_aloud=args.speak, model=args.model)
+        return 0
+    if command == "model-eval":
+        if sys.platform != "darwin":
+            raise ValueError("This evaluation uses the macOS check runner")
+        results = []
+        for tag in args.models:
+            for fixture in evaluate.FIXTURES:
+                if args.fixture is None or args.fixture == fixture["name"]:
+                    result = evaluate.trial(fixture, tag)
+                    results.append(result)
+                    emit(result)
+        return int(not all(row["passed"] for row in results))
+    if command == "model-smoke":
+        results = models.smoke(args.models)
+        emit(results)
+        return int(any(row["status"] != "passed" for row in results))
+    if command == "doctor":
+        doctor()
+        return 0
+    if command == "restore":
+        emit({"state": str(portable.restore(args.archive, args.new_state_directory.resolve(), identity=args.identity))})
+        return 0
+    if command == "copy-model":
+        emit(portable.copy_model(args.source, args.destination, args.tag))
+        return 0
+    if command == "install-usb":
+        emit(portable.install_usb(args.volume, args.source, args.model))
+        return 0
+    if command == "verify-usb":
+        emit(portable.verify_usb(args.directory))
+        return 0
+    if command == "brief":
+        emit(workflows.inspect(args.directory))
+        return 0
+    if command == "baseline":
+        result = workflows.baseline(args.directory, args.check, args.reuse_deps)
+        emit(result)
+        return 0 if result["exit"] == 0 else 1
+    store = Store()
+    if command == "dashboard":
+        emit(store.dashboard())
+    elif command in {"attach", "register"}:
+        directory = args.directory.resolve(strict=True)
+        repo.revision(directory)
+        root = Path(os.fsdecode(repo.git(directory, "rev-parse", "--show-toplevel").rstrip(b"\n"))).resolve()
+        if command == "attach":
+            emit({"project": store.attach(root), "repository": str(root)})
+            return 0
+        contracts = [json.loads(value) for value in args.check]
+        if any(not isinstance(row, list) or not row or len(row) > 50 or any(
+                not isinstance(arg, str) or "\0" in arg or not arg for arg in row) for row in contracts):
+            raise ValueError("Every check must be a JSON array of nonempty argument strings")
+        if args.image and (args.image.startswith("-") or any(c.isspace() for c in args.image)):
+            raise ValueError("Invalid Docker image name")
+        store.register(args.name, root, contracts, macos.BACKEND if args.native_checks else args.image)
+        emit({"project": args.name, "repository": str(root), "checks": contracts})
+    elif command == "queue":
+        project = store.project(args.project)
+        if not project["path"] or not args.objective.strip() or len(args.objective) > 3000:
+            raise ValueError("Supply a scoped objective and reconnect the repository if imported")
+        if args.depends and not store.tasks(args.depends):
+            raise ValueError("Unknown prerequisite task")
+        base = repo.revision(project["path"])
+        names = repo.snapshot(project["path"], base) if args.focus else {}
+        if len(args.focus) > 6 or any(path not in names for path in args.focus):
+            raise ValueError("Choose up to six supported files tracked at HEAD for --focus")
+        objective = args.objective
+        if args.workflow:
+            objective += "\n" + workflows.OBJECTIVES[args.workflow]
+        if args.recipe:
+            recipes = store.recipes(args.recipe)
+            if not recipes:
+                raise ValueError("Unknown recipe")
+            objective += "\nReference recipe (verify it applies here): " + recipes[0]["instructions"]
+        mode = "inspect" if args.workflow == "review" and args.mode != "manage" else args.mode
+        task_id = store.enqueue(args.project, base, objective, mode, args.model,
+                                args.priority, args.depends, args.focus)
+        emit({"id": task_id, "status": "queued"})
+        if args.run:
+            result = worker.run(store, task_id)
+            if result is None:
+                raise ValueError("Task is queued and waiting for its prerequisite")
+            emit(result)
+            return int(result["status"] in {"blocked", "failed"})
+    elif command == "observe":
+        project = store.project(args.project)
+        if not project["path"] or not args.objective.strip() or len(args.objective) > 3000 or args.interval < 5:
+            raise ValueError("Supply a registered project, scoped objective and interval of at least five seconds")
+        while True:
+            event = store.observe(args.project, repo.revision(project["path"]), args.objective)
+            if event["status"] != "unchanged" or not args.watch:
+                emit(event)
+            if not args.watch:
+                return 0
+            time.sleep(args.interval)
+    elif command == "run":
+        if args.id and (args.drain or args.watch):
+            raise ValueError("Choose a specific task, drain, or watch")
+        exit_code = 0
+        while True:
+            try:
+                result = worker.run(store, args.id)
+            except WorkerBusy:
+                if not args.watch:
+                    raise
+                time.sleep(3)
+                continue
+            if result:
+                emit(result)
+                if result["status"] in {"blocked", "failed"}:
+                    exit_code = 1
+            if not (args.drain or args.watch) or (not result and not args.watch):
+                return exit_code if result or args.drain else 1
+            if not result:
+                time.sleep(3)
+    elif command in {"status", "review"}:
+        rows = store.tasks(args.id)
+        for row in rows:
+            row["result"] = json.loads(row["result"]) if row["result"] else None
+        if command == "review":
+            if not rows:
+                raise ValueError("Unknown task")
+            result = rows[0]["result"]
+            if result and result.get("patch"):
+                path = store.home / "patches" / result["patch"]
+                if portable.file_digest(path) != result["sha256"]:
+                    raise ValueError("Patch checksum changed")
+                rows[0]["patch_path"] = str(path)
+        if command == "review" and args.markdown:
+            print(workflows.markdown(rows[0]))
+        else:
+            emit(rows)
+    elif command == "recover":
+        store.recover(args.id, args.worker_stopped)
+        emit({"id": args.id, "status": "queued"})
+    elif command == "note":
+        if args.body is not None:
+            store.note(args.project, args.label, args.body)
+        emit(store.notes(args.project))
+    elif command == "save-recipe":
+        rows = store.tasks(args.id)
+        if not rows or rows[0]["status"] != "verified" or not rows[0]["result"]:
+            raise ValueError("Provide a verified patch task")
+        if not args.name.strip() or len(args.name) > 80 or not args.instructions.strip() or len(args.instructions) > 1200:
+            raise ValueError("Provide a short recipe name and concrete instructions")
+        row = rows[0]
+        result = json.loads(row["result"])
+        if (not result.get("patch") or
+                portable.file_digest(store.home / "patches" / result["patch"]) != result.get("sha256")):
+            raise ValueError("The verified patch is missing or its checksum changed")
+        provenance = {"project": row["project"], "base": row["base"], "sha256": result["sha256"]}
+        store.save_recipe(args.name, args.id, args.instructions, provenance)
+        emit(store.recipes(args.name)[0])
+    elif command == "recipes":
+        emit(store.recipes(args.name))
+    elif command == "checkpoint":
+        emit({"checkpoint": str(portable.export(store, args.archive, recipient=args.recipient,
+                                                include_history=args.include_history))})
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except (ValueError, OSError, KeyError, zipfile.BadZipFile) as exc:
+        print(f"engineer: {exc}", file=sys.stderr)
+        sys.exit(2)

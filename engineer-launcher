@@ -1,0 +1,19 @@
+#!/bin/sh
+set -eu
+
+# Finder and AppleScript commonly start with /usr/bin before Homebrew.
+PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:${PATH:-}"
+export PATH
+
+if [ "$#" -eq 0 ]; then set -- --help; fi
+app_dir="$HOME/Library/Application Support/Local Engineer"
+
+for python in /opt/homebrew/bin/python3 /usr/local/bin/python3 "$(command -v python3 || true)"; do
+    if [ -n "$python" ] && [ -x "$python" ] &&
+       "$python" -I -c 'import sys, tomllib; sys.exit(sys.version_info < (3, 11))' >/dev/null 2>&1; then
+        exec "$python" -IB -c 'import runpy, sys; sys.path.insert(0, sys.argv.pop(1)); runpy.run_module("engineer", run_name="__main__", alter_sys=True)' "$app_dir" "$@"
+    fi
+done
+
+printf '%s\n' 'Local Engineer requires Python 3.11 or newer. Install a supported Python and try again.' >&2
+exit 1

@@ -1,0 +1,40 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Engineer: Repository brief",
+      "type": "process",
+      "command": "python3",
+      "args": ["-m", "engineer", "brief", "${input:repoPath}"],
+      "problemMatcher": []
+    },
+    {
+      "label": "Engineer: Queue scoped task",
+      "type": "process",
+      "command": "python3",
+      "args": ["-m", "engineer", "queue", "${input:project}", "${input:objective}", "--workflow", "${input:workflow}"],
+      "problemMatcher": []
+    },
+    {
+      "label": "Engineer: Run queued tasks",
+      "type": "process",
+      "command": "python3",
+      "args": ["-m", "engineer", "run", "--drain"],
+      "problemMatcher": []
+    },
+    {
+      "label": "Engineer: Review task",
+      "type": "process",
+      "command": "python3",
+      "args": ["-m", "engineer", "review", "${input:task}", "--markdown"],
+      "problemMatcher": []
+    }
+  ],
+  "inputs": [
+    {"id": "repoPath", "type": "promptString", "description": "Repository path"},
+    {"id": "project", "type": "promptString", "description": "Registered project name"},
+    {"id": "objective", "type": "promptString", "description": "Specific objective and acceptance criteria"},
+    {"id": "workflow", "type": "pickString", "description": "Task workflow", "options": ["bug", "ui", "refactor", "review"]},
+    {"id": "task", "type": "promptString", "description": "Task ID"}
+  ]
+}
