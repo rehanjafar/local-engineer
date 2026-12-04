@@ -9,6 +9,22 @@ Optional extras include a Windows worker that runs at sign-in, a Mac Mini with c
 Install the Mini with `./install-mini.command` on macOS 14 or later with the Swift
 toolchain available. Open **Engineer Mini** from your user Applications folder. The task panel can pause, resume, or cancel queued work and shows whether a finished run produced a review patch, passed its checks, or was blocked.
 
+## Terminal workbench
+
+```sh
+./start-macos.command workbench /path/to/repo
+python3 -m engineer workbench /path/to/repo
+```
+
+On Windows use `start-windows.cmd workbench C:\path\to\repo`. Leave out the path to select a registered project or attach a checkout from the workbench.
+
+- **n** creates a task and shows the available local Ollama models. Choose inspect for read-only work, edit for a review patch, or check to run configured checks.
+- **r** runs the selected job. **v** opens its summary, check status and patch location. The workbench never applies a patch.
+- **p** pauses or resumes queued work; **c** confirms cancellation; **k** retries a blocked, failed or review task. Use the separate `recover --worker-stopped` command after a hard kill.
+- **m** checks which models are available. **q** exits. Commands are typed and confirmed with Enter, so this also works in plain terminals and over SSH.
+
+The workbench uses the same queue and status as the Mini and the scriptable commands below. It works without extra Python packages. Attaching a project does not configure a verifier; use `register --check` and a verifier before trusting a task's checks.
+
 ## Start the toolkit
 
 From this folder, run `./start-macos.command doctor`. On Windows, run `start-windows.cmd doctor` from a terminal. The examples below use the equivalent cross-platform command `python3 -m engineer`. On Windows use `py -3 -m engineer` when Python Launcher is installed.
