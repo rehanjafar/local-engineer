@@ -85,6 +85,8 @@ Queue identical tasks and base commits with two explicit `--model` tags. Compare
 
 Run `python3 -B -m unittest discover -s tests -v` for the offline regression suite. It runs the real CLI with a loopback HTTP fixture and disposable Git repositories. The encrypted checkpoint test requires `age`; live Ollama inference and Docker verification are separate checks.
 
+For a real Ollama check, use an already installed model: `python3 tools/live_smoke.py --model qwen2.5-coder:0.5b`. It uses a disposable Git checkout, requires the model to propose a specific one-line fix, and checks that the patch leaves the checkout untouched until explicitly applied in the test. This passed on Linux with Ollama 0.40.19 and that model. It does not measure general patch quality or verify Docker or native launchers.
+
 ## MacBook workflows
 
 Run `./start-macos.command brief /path/to/repo` to discover the stack and the committed test, build, lint and type-check commands. It recognizes Next.js, React, npm/pnpm projects, Python and Racket. The detection does not execute anything or use an AI model.
