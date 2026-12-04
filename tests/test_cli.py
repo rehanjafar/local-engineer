@@ -33,7 +33,10 @@ def local_model(respond):
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(content)))
             self.end_headers()
-            self.wfile.write(content)
+            try:
+                self.wfile.write(content)
+            except (BrokenPipeError, ConnectionResetError):
+                pass  # Some worker lifecycle tests intentionally disconnect mid-request.
 
         do_GET = do_POST = handle_request
 

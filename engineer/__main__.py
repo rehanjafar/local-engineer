@@ -76,7 +76,14 @@ def parser():
         command.add_argument("id", nargs="?" if name == "status" else None)
         if name == "review":
             command.add_argument("--markdown", action="store_true")
-    recover = sub.add_parser("recover")
+    for name, description in (
+        ("pause", "Keep a queued job from starting"),
+        ("resume", "Put a paused job back into the queue"),
+        ("cancel", "Cancel a queued or paused job"),
+    ):
+        action = sub.add_parser(name, help=description)
+        action.add_argument("id")
+    recover = sub.add_parser("recover", help="Requeue a blocked, failed or interrupted job")
     recover.add_argument("id")
     recover.add_argument("--worker-stopped", action="store_true")
     note = sub.add_parser("note")
@@ -231,11 +238,11 @@ def main():
         mode = "inspect" if args.workflow == "review" and args.mode != "manage" else args.mode
         task_id = store.enqueue(args.project, base, objective, mode, args.model,
                                 args.priority, args.depends, args.focus)
-        emit({"id": task_id, "status": "queued"})
+        emit({"id": task_id, "status": store.tasks(task_id)[0]["status"]})
         if args.run:
             result = worker.run(store, task_id)
             if result is None:
-                raise ValueError("Task is queued and waiting for its prerequisite")
+                raise ValueError(store.task_unavailable(task_id))
             emit(result)
             return int(result["status"] in {"blocked", "failed"})
     elif command == "observe":
@@ -265,6 +272,8 @@ def main():
                 emit(result)
                 if result["status"] in {"blocked", "failed"}:
                     exit_code = 1
+            if not result and args.id:
+                raise ValueError(store.task_unavailable(args.id))
             if not (args.drain or args.watch) or (not result and not args.watch):
                 return exit_code if result or args.drain else 1
             if not result:
@@ -286,6 +295,8 @@ def main():
             print(workflows.markdown(rows[0]))
         else:
             emit(rows)
+    elif command in {"pause", "resume", "cancel"}:
+        emit({"id": args.id, "status": store.change_queued(args.id, command)})
     elif command == "recover":
         store.recover(args.id, args.worker_stopped)
         emit({"id": args.id, "status": "queued"})
@@ -318,6 +329,8 @@ def main():
 if __name__ == "__main__":
     try:
         sys.exit(main())
+    except worker.WorkerTerminated:
+        sys.exit(143)
     except KeyboardInterrupt:
         sys.exit(130)
     except (ValueError, OSError, KeyError, zipfile.BadZipFile) as exc:

@@ -87,7 +87,10 @@ def export(store, destination, *, recipient=None, include_history=False):
             bundle.writestr("manifest.json", json.dumps(
                 {"version": 2 if include_history else 1,
                  "files": {key: file_digest(path) for key, path in files.items()}}))
-        output = staging.open("xb")
+        # Keep disposable and finished archives private on POSIX filesystems.
+        # O_EXCL preserves the existing no-overwrite behavior.
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+        output = os.fdopen(os.open(staging, flags, 0o600), "wb")
         try:
             with output:
                 if encrypted:
@@ -118,7 +121,9 @@ def restore(source, destination, *, identity=None):
     destination.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=destination.parent) as temp, TemporaryDirectory() as scratch:
         stage = Path(temp) / "state"
-        (stage / "patches").mkdir(parents=True)
+        # This directory is renamed out of the private temp parent on success.
+        stage.mkdir(mode=0o700)
+        (stage / "patches").mkdir(mode=0o700)
         if encrypted:
             plaintext = Path(scratch) / "checkpoint.zip"
             options = ["--identity=" + str(identity.resolve(strict=True))] if identity else []

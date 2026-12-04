@@ -1,4 +1,6 @@
+import os
 from pathlib import Path
+import stat
 import shutil
 import subprocess
 from tempfile import TemporaryDirectory
@@ -20,6 +22,24 @@ class PortableTest(unittest.TestCase):
             (package / "start-windows.cmd").write_text("changed", encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "changed toolkit file"):
                 portable.verify_usb(package)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX permission bits")
+    def test_checkpoint_file_and_restored_state_are_private(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            previous = os.umask(0o022)
+            try:
+                source = Store(root / "source")
+                source.register("demo", root, [], None)
+                source.note("demo", "local notes", "not public")
+                checkpoint = portable.export(source, root / "handoff.zip")
+                restored = portable.restore(checkpoint, root / "restored")
+            finally:
+                os.umask(previous)
+            self.assertEqual(stat.S_IMODE(checkpoint.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(restored.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE((restored / "patches").stat().st_mode), 0o700)
+            self.assertEqual(Store(restored).notes("demo"), {"local notes": "not public"})
 
     @unittest.skipUnless(shutil.which("age") and shutil.which("age-keygen"), "age is unavailable")
     def test_encrypted_handoff_preserves_recent_history_and_rejects_tampering(self):

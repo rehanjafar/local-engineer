@@ -1,5 +1,8 @@
 import json
 import os
+import signal
+import threading
+from contextlib import contextmanager
 import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -54,7 +57,32 @@ def repair_details(verification):
             and item.get("output") and "index" in item][:2]
 
 
+class WorkerTerminated(KeyboardInterrupt):
+    """SIGTERM lets the worker finish its cleanup before the CLI exits."""
+
+
+@contextmanager
+def handle_termination():
+    if os.name != "posix" or threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    def stop(signum, frame):
+        raise WorkerTerminated
+
+    old = signal.signal(signal.SIGTERM, stop)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, old)
+
+
 def run(store, task_id=None, *, loader=models.installed, generator=models.generate):
+    with store.worker_lock(), handle_termination():
+        return _run_locked(store, task_id, loader=loader, generator=generator)
+
+
+def _run_locked(store, task_id, *, loader, generator):
     task = store.claim(task_id)
     if task is None:
         return None
@@ -164,8 +192,9 @@ def run(store, task_id=None, *, loader=models.installed, generator=models.genera
                 result.update(patch=artifact.name, sha256=repo.digest(patch),
                               files=sorted(edits), verification=verification)
                 status = {"passed": "verified", "failed": "failed"}.get(verification["status"], "review")
-    except KeyboardInterrupt:
-        store.finish(task, "blocked", {**result, "error": "Worker interrupted"})
+    except KeyboardInterrupt as exc:
+        reason = "Worker stopped by SIGTERM" if isinstance(exc, WorkerTerminated) else "Worker interrupted"
+        store.finish(task, "blocked", {**result, "error": reason})
         raise
     except (ValueError, OSError, KeyError, SyntaxError, RuntimeError) as exc:
         status = "blocked"

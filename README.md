@@ -43,7 +43,12 @@ Jobs carry a pinned Git commit. Review the result against that commit and inspec
 
 On Windows, the optional **Local Engineer Worker** scheduled task runs the local queue while you’re signed in and the computer is awake. On a Windows installation under `%LOCALAPPDATA%\Programs\Local Engineer Toolkit`, run `install-windows-worker.ps1` to install it. Add jobs without `--run` to leave them for the worker. Open Task Scheduler to check or stop the worker.
 
-Use `--mode inspect` for read-only repository analysis and `--mode check` for project verification without inference. Pass `--priority` and `--depends TASK_ID` to order work. Prerequisites must be verified or completed. `run --watch` waits for queued tasks. Ctrl+C stops the worker. Use `recover TASK_ID --worker-stopped` to requeue an interrupted task after confirming its previous worker has stopped.
+Use `--mode inspect` for read-only repository analysis and `--mode check` for project verification without inference. Pass `--priority` and `--depends TASK_ID` to order work. Prerequisites must be verified or completed; a cancelled prerequisite will not unlock dependent jobs.
+
+- `python3 -m engineer pause TASK_ID` holds a queued job without losing it. `resume TASK_ID` makes it runnable again.
+- `python3 -m engineer cancel TASK_ID` cancels a queued or paused job. Neither pause nor cancel interrupts active work.
+- `run --watch` waits for runnable tasks. Ctrl+C or SIGTERM on macOS/Linux stops the worker and leaves an active task blocked, with a reason visible in `review`.
+- `recover TASK_ID` requeues a blocked, failed or review job. After a hard kill or forced shutdown leaves a job marked running, confirm that its worker has stopped, then use `recover TASK_ID --worker-stopped`. A worker holding the state lock cannot be overridden. Update all launchers sharing an `ENGINEER_HOME` together; do not share an active state directory over a network filesystem.
 
 ## Verification
 

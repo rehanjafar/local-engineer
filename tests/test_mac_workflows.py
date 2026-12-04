@@ -1,3 +1,4 @@
+from contextlib import closing
 import json
 from pathlib import Path
 import sqlite3
@@ -68,7 +69,7 @@ class MacWorkflows(unittest.TestCase):
         store = Store(directory)
         store.register("demo", self.root, [], None)
         task = store.enqueue("demo", "a" * 40, "Existing", "inspect", None, 0, None)
-        with sqlite3.connect(store.path) as db:
+        with closing(sqlite3.connect(store.path)) as db, db:
             db.execute("ALTER TABLE tasks DROP COLUMN focus")
         reopened = Store(directory)
         self.assertEqual(reopened.claim(task)["focus"], "[]")

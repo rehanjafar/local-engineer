@@ -1,4 +1,5 @@
 from contextlib import contextmanager
+import errno
 import json
 import os
 from pathlib import Path
@@ -67,6 +68,60 @@ class Store:
         finally:
             db.close()
 
+    @contextmanager
+    def worker_lock(self):
+        """Hold a process-owned lock; the OS releases it even after a hard stop."""
+        filename = self.home / "worker.lock"
+        descriptor = os.open(filename, os.O_CREAT | os.O_RDWR, 0o600)
+        with os.fdopen(descriptor, "r+b") as handle:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                if exc.errno in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}:
+                    raise WorkerBusy("Another worker process is active for this state directory.") from exc
+                raise
+            yield
+
+    def task_unavailable(self, task_id):
+        with self.db() as db:
+            row = db.execute(
+                "SELECT t.status,t.depends,d.status AS dependency_status FROM tasks t "
+                "LEFT JOIN tasks d ON d.id=t.depends WHERE t.id=?", (task_id,),
+            ).fetchone()
+        if row is None:
+            return f"Unknown task: {task_id}"
+        if row["status"] != "queued":
+            hint = (" Use resume first." if row["status"] == "paused" else
+                    " Use recover to retry." if row["status"] in {"review", "blocked", "failed"} else "")
+            return f"Task {task_id} is {row['status']}, not queued.{hint}"
+        if row["depends"] and row["dependency_status"] not in {"verified", "completed"}:
+            return f"Task {task_id} is waiting for prerequisite {row['depends']} ({row['dependency_status']})."
+        return f"Task {task_id} is queued. Try run again."
+
+    def change_queued(self, task_id, action):
+        sources, target = {
+            "pause": (("queued",), "paused"),
+            "resume": (("paused",), "queued"),
+            "cancel": (("queued", "paused"), "cancelled"),
+        }[action]
+        with self.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT status FROM tasks WHERE id=?", (task_id,)).fetchone()
+            if row is None:
+                raise ValueError(f"Unknown task: {task_id}")
+            if row["status"] == target:
+                return target
+            if row["status"] not in sources:
+                raise ValueError(f"Cannot {action} a {row['status']} task. Only {', '.join(sources)} tasks can be {target}.")
+            db.execute("UPDATE tasks SET status=?,updated=? WHERE id=?", (target, time.time(), task_id))
+            self.event(db, task_id, target)
+        return target
+
     def project(self, name):
         with self.db() as db:
             row = db.execute("SELECT * FROM projects WHERE name=?", (name,)).fetchone()
@@ -102,7 +157,7 @@ class Store:
             db.execute("BEGIN IMMEDIATE")
             existing = db.execute(
                 "SELECT id FROM tasks WHERE project=? AND base=? AND objective=? AND mode=? "
-                "AND model IS ? AND depends IS ? AND focus=? AND status IN ('queued','running')",
+                "AND model IS ? AND depends IS ? AND focus=? AND status IN ('queued','paused','running')",
                 (name, base, objective, mode, model, depends, focus),
             ).fetchone()
             if existing:
@@ -119,8 +174,10 @@ class Store:
     def claim(self, task_id=None):
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
-            if db.execute("SELECT 1 FROM tasks WHERE status='running'").fetchone():
-                raise WorkerBusy("A task already owns the worker. Use recover only after its process has stopped.")
+            previous = db.execute("SELECT id FROM tasks WHERE status='running'").fetchone()
+            if previous:
+                raise WorkerBusy(f"Task {previous['id']} is still marked running. After confirming its worker "
+                                 f"stopped, run recover {previous['id']} --worker-stopped.")
             row = db.execute(
                 "SELECT t.* FROM tasks t LEFT JOIN tasks d ON t.depends=d.id "
                 "WHERE t.status='queued' AND (t.depends IS NULL OR d.status IN ('verified','completed')) "
@@ -169,13 +226,13 @@ class Store:
         return {"projects": projects, "tasks": tasks}
 
     def recover(self, task_id, force=False):
-        with self.db() as db:
+        with self.worker_lock(), self.db() as db:
             db.execute("BEGIN IMMEDIATE")
-            row = db.execute("SELECT status,updated FROM tasks WHERE id=?", (task_id,)).fetchone()
+            row = db.execute("SELECT status FROM tasks WHERE id=?", (task_id,)).fetchone()
             if row is None or row["status"] not in {"running", "blocked", "failed", "review"}:
                 raise ValueError("Task cannot be requeued from its current state")
-            if row["status"] == "running" and time.time() - row["updated"] < 1800 and not force:
-                raise ValueError("Recent running task. Confirm its worker stopped before using --worker-stopped.")
+            if row["status"] == "running" and not force:
+                raise ValueError("Task is still marked running. Confirm its worker stopped before using --worker-stopped.")
             db.execute("UPDATE tasks SET status='queued',token=NULL,result=NULL,updated=? WHERE id=?",
                        (time.time(), task_id))
             self.event(db, task_id, "queued")
