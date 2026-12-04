@@ -23,6 +23,22 @@ class PortableTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "changed toolkit file"):
                 portable.verify_usb(package)
 
+    def test_windows_install_copies_an_independent_launcher_and_refuses_replacement(self):
+        with TemporaryDirectory() as temp:
+            install = Path(temp) / "toolkit with spaces"
+            result = portable.install_windows(install)
+            self.assertFalse(result["startup_worker_installed"])
+            self.assertTrue(Path(result["launcher"]).is_file())
+            self.assertTrue((install / "engineer/__main__.py").is_file())
+            if os.name == "nt":
+                args = ["cmd", "/d", "/c", "engineer.cmd", "--help"]
+            else:
+                args = [os.fspath(Path(os.sys.executable)), "-B", "-m", "engineer", "--help"]
+            launched = subprocess.check_output(args, cwd=install, text=True, timeout=20)
+            self.assertIn("install-windows", launched)
+            with self.assertRaisesRegex(ValueError, "no Windows install was replaced"):
+                portable.install_windows(install)
+
     @unittest.skipUnless(os.name == "posix", "POSIX permission bits")
     def test_checkpoint_file_and_restored_state_are_private(self):
         with TemporaryDirectory() as temp:

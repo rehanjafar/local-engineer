@@ -191,10 +191,14 @@ def changes(root, base, names, response, sources=None):
 
 def attach_history(root, base, directory):
     # Borrow immutable objects. Keep refs, config, index and new objects local.
-    subprocess.run(["git", "init", "-q", str(directory)], check=True, timeout=30)
-    objects = git(root, "rev-parse", "--path-format=absolute", "--git-path", "objects").decode().strip()
+    object_format = git(root, "rev-parse", "--show-object-format").decode().strip()
+    git(directory, "init", "-q", f"--object-format={object_format}")
+    objects = git(root, "rev-parse", "--path-format=absolute", "--git-path", "objects").rstrip(b"\r\n")
+    if not objects or b"\n" in objects or b"\r" in objects:
+        raise ValueError("Git object paths with line breaks cannot be used for a portable patch")
     alternate = directory / ".git" / "objects" / "info" / "alternates"
-    alternate.write_text(objects + "\n", encoding="utf-8")
+    # Git reads one LF-terminated path per line, even with Git for Windows.
+    alternate.write_bytes(objects + b"\n")
     git(directory, "update-ref", "--no-deref", "HEAD", base)
     git(directory, "read-tree", base)
 

@@ -113,6 +113,8 @@ def parser():
     install.add_argument("volume", type=Path)
     install.add_argument("--model")
     install.add_argument("--source", type=Path, default=model.get_default("source"))
+    windows = sub.add_parser("install-windows", help="Install a Windows launcher without enabling startup")
+    windows.add_argument("--destination", type=Path, help="A fresh toolkit folder, optional")
     verify = sub.add_parser("verify-usb", help="Check the toolkit files in a portable package")
     verify.add_argument("directory", type=Path)
     return cli
@@ -188,6 +190,15 @@ def main():
         return 0
     if command == "install-usb":
         emit(portable.install_usb(args.volume, args.source, args.model))
+        return 0
+    if command == "install-windows":
+        if os.name != "nt":
+            raise ValueError("Run install-windows on Windows; use start-macos.command on the Mac")
+        local = os.environ.get("LOCALAPPDATA")
+        if not args.destination and not local:
+            raise ValueError("LOCALAPPDATA is not set; pass a fresh --destination")
+        destination = args.destination or Path(local) / "Programs" / "Local Engineer Toolkit"
+        emit(portable.install_windows(destination))
         return 0
     if command == "verify-usb":
         emit(portable.verify_usb(args.directory))

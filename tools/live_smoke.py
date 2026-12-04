@@ -9,13 +9,31 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-ORIGINAL = "def total(a, b):\n    return a - b\n"
+FIXTURES = {
+    "python": (
+        "maths.py", "def total(a, b):\n    return a - b\n", "a - b", "a + b",
+        "In maths.py, correct total to add its arguments rather than subtract. Change only the return expression.",
+        (sys.executable, "-B", "-c", "from maths import total; assert total(3,4)==7; assert total(-5,2)==-3"),
+    ),
+    "javascript": (
+        "pages.mjs",
+        "/** Return the number of pages needed to display all results. */\n"
+        "export function pageCount(total, pageSize) {\n  return Math.floor(total / pageSize);\n}\n",
+        "Math.floor", "Math.ceil",
+        "Fix pageCount in pages.mjs so the partial final page is counted. Use Math.ceil for the division and change nothing else.",
+        ("node", "--input-type=module", "-e",
+         'import assert from "node:assert/strict"; import {pageCount} from "./pages.mjs";'
+         'assert.equal(pageCount(21,10),3); assert.equal(pageCount(20,10),2); assert.equal(pageCount(0,10),0);'),
+    ),
+}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", required=True, help="An already installed Ollama model tag")
+    parser.add_argument("--fixture", choices=FIXTURES, default="python", help="Language for the disposable sample")
     args = parser.parse_args()
+    name, original, wrong, correct, objective, test = FIXTURES[args.fixture]
 
     with tempfile.TemporaryDirectory(prefix="engineer-live-smoke-") as temp:
         workspace = Path(temp)
@@ -43,15 +61,14 @@ def main():
         if smoke.get("status") != "passed":
             raise RuntimeError(smoke.get("error", "Model smoke did not pass"))
         git("init", "-q")
-        source = repo / "maths.py"
-        source.write_text(ORIGINAL, encoding="utf-8")
-        git("add", "maths.py")
+        git("config", "core.autocrlf", "false")
+        source = repo / name
+        source.write_bytes(original.encode())
+        git("add", name)
         git("-c", "user.name=Local Fixture", "-c", "user.email=fixture@example.invalid",
-            "-c", "commit.gpgsign=false", "commit", "-qm", "Add sample arithmetic")
+            "-c", "commit.gpgsign=false", "commit", "-qm", "Add sample code")
         cli("register", "fixture", str(repo))
-        task = cli("queue", "fixture",
-                   "In maths.py, correct total to add its arguments rather than subtract. Change only the return expression.",
-                   "--model", args.model, "--focus", "maths.py")["id"]
+        task = cli("queue", "fixture", objective, "--model", args.model, "--focus", name)["id"]
         result = cli("run", task)
         if result.get("status") != "review" or git("status", "--porcelain"):
             raise RuntimeError("Expected an unapplied patch and a clean sample checkout")
@@ -60,13 +77,14 @@ def main():
             raise RuntimeError("Review did not contain a patch")
         git("apply", "--check", patch)
         git("apply", patch)
-        if source.read_text(encoding="utf-8") != ORIGINAL.replace("a - b", "a + b"):
+        if source.read_bytes() != original.replace(wrong, correct).encode():
             raise RuntimeError("Candidate was not the requested one-line fix")
-        print(f"{smoke['model']}: model smoke and reviewable arithmetic patch passed")
+        subprocess.run(test, cwd=repo, check=True, timeout=20)
+        print(f"{smoke['model']}: model smoke, reviewable patch and {args.fixture} behavior checks passed")
 
 
 if __name__ == "__main__":
     try:
         main()
-    except (RuntimeError, subprocess.SubprocessError) as error:
+    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
         raise SystemExit(f"Live smoke failed: {error}")

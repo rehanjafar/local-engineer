@@ -7,9 +7,9 @@ The CLI test suite exercises the queue, the local HTTP request, diff generation 
 Optional extras include a Windows worker that runs at sign-in, a Mac Mini with chat and a task panel, and encrypted checkpoints for carrying work and optional recent chat between machines.
 
 Install the Mini with `./install-mini.command` on macOS 14 or later with the Swift
-toolchain available. Open **Engineer Mini** from your user Applications folder.
+toolchain available. Open **Engineer Mini** from your user Applications folder. The task panel can pause, resume, or cancel queued work and shows whether a finished run produced a review patch, passed its checks, or was blocked.
 
-## Start on macOS
+## Start the toolkit
 
 From this folder, run `./start-macos.command doctor`. On Windows, run `start-windows.cmd doctor` from a terminal. The examples below use the equivalent cross-platform command `python3 -m engineer`. On Windows use `py -3 -m engineer` when Python Launcher is installed.
 
@@ -41,7 +41,9 @@ python3 -m engineer review TASK_ID
 
 Jobs carry a pinned Git commit. Review the result against that commit and inspect its diff before applying it. Use `git apply --check /path/to/task.patch` to check if a patch applies to your current tree. The system doesn't use uncommitted files as model context. The patch generator works in a temporary Git repository and exports a patch without writing to your repository.
 
-On Windows, the optional **Local Engineer Worker** scheduled task runs the local queue while you’re signed in and the computer is awake. On a Windows installation under `%LOCALAPPDATA%\Programs\Local Engineer Toolkit`, run `install-windows-worker.ps1` to install it. Add jobs without `--run` to leave them for the worker. Open Task Scheduler to check or stop the worker.
+From a fresh Windows checkout, run `start-windows.cmd install-windows` to copy the toolkit into `%LOCALAPPDATA%\Programs\Local Engineer Toolkit`. This creates `engineer.cmd` and leaves the startup worker off. The installer will not overwrite an existing toolkit; you can always use the launcher directly from an updated checkout.
+
+The optional **Local Engineer Worker** scheduled task runs the local queue while you’re signed in and the computer is awake. From the stationary installation at the default location, run `install-windows-worker.ps1` only if you want it to start at sign-in. Add jobs without `--run` to leave them for the worker. Open Task Scheduler to check or stop the worker.
 
 Use `--mode inspect` for read-only repository analysis and `--mode check` for project verification without inference. Pass `--priority` and `--depends TASK_ID` to order work. Prerequisites must be verified or completed; a cancelled prerequisite will not unlock dependent jobs.
 
@@ -90,7 +92,7 @@ Queue identical tasks and base commits with two explicit `--model` tags. Compare
 
 Run `python3 -B -m unittest discover -s tests -v` for the offline regression suite. It runs the real CLI with a loopback HTTP fixture and disposable Git repositories. The encrypted checkpoint test requires `age`; live Ollama inference and Docker verification are separate checks.
 
-For a real Ollama check, use an already installed model: `python3 tools/live_smoke.py --model qwen2.5-coder:0.5b`. It uses a disposable Git checkout, requires the model to propose a specific one-line fix, and checks that the patch leaves the checkout untouched until explicitly applied in the test. This passed on Linux with Ollama 0.40.19 and that model. It does not measure general patch quality or verify Docker or native launchers.
+For a real Ollama check, use an already installed model: `python3 tools/live_smoke.py --model qwen2.5-coder:0.5b`. Add `--fixture javascript` if Node.js is installed. Both fixtures create a disposable Git checkout, check that the model leaves it untouched, explicitly apply the proposed one-line patch, and run behavioral assertions. Both passed on Linux with Ollama 0.40.19 and that model. This is a smoke test, not a general patch quality benchmark.
 
 ## MacBook workflows
 

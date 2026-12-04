@@ -7,7 +7,21 @@ struct Turn: Decodable {
     let answer: String
 }
 
-func engineer(_ args: [String]) throws -> String {
+private struct EngineerProcessResult {
+    let status: Int32
+    let text: String
+
+    func checkedText() throws -> String {
+        guard status == 0 else {
+            throw NSError(domain: "Engineer", code: Int(status), userInfo: [
+                NSLocalizedDescriptionKey: text.isEmpty ? "Engineer could not complete the request." : text
+            ])
+        }
+        return text
+    }
+}
+
+private func engineerProcess(_ args: [String]) throws -> EngineerProcessResult {
     let process = Process()
     process.executableURL = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent(".local/bin/engineer")
@@ -19,11 +33,11 @@ func engineer(_ args: [String]) throws -> String {
     let bytes = output.fileHandleForReading.readDataToEndOfFile()
     process.waitUntilExit()
     let text = String(decoding: bytes, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-    if process.terminationStatus != 0 {
-        throw NSError(domain: "Engineer", code: Int(process.terminationStatus),
-                      userInfo: [NSLocalizedDescriptionKey: text.isEmpty ? "Engineer could not complete the request." : text])
-    }
-    return text
+    return EngineerProcessResult(status: process.terminationStatus, text: text)
+}
+
+func engineer(_ args: [String]) throws -> String {
+    try engineerProcess(args).checkedText()
 }
 
 enum Mood: String, CaseIterable {
@@ -296,6 +310,49 @@ private struct TaskDashboard: Decodable {
 
 private struct ProjectAttachment: Decodable { let project: String }
 
+private struct TaskReceipt: Decodable {
+    let id: String
+    let status: String
+
+    var queueMessage: String {
+        switch status {
+        case "queued": return "Queued. Run it now or leave it for the worker."
+        case "paused": return "This task is already paused. Resume it to put it back in the queue."
+        case "running": return "This task is already running."
+        default: return "Task status: \(status)."
+        }
+    }
+
+    var runMessage: String {
+        switch status {
+        case "verified": return "Configured checks passed. Review the report."
+        case "review": return "Patch needs review. Check the report before applying it."
+        case "completed": return "Review finished. Results are in the report."
+        case "blocked": return "Task is blocked. See the report for the next step."
+        case "failed": return "Task failed. See the report for details."
+        default: return "Task status: \(status)."
+        }
+    }
+}
+
+private func runReceipt(_ id: String) throws -> TaskReceipt {
+    let result = try engineerProcess(["run", id])
+    // The CLI emits a receipt on exit 1 for failed/blocked work as well as on success.
+    let receipt = try? JSONDecoder().decode(TaskReceipt.self, from: Data(result.text.utf8))
+    if let receipt, receipt.id == id, (result.status == 0 || result.status == 1) {
+        return receipt
+    }
+    if result.status == 1 && result.text.isEmpty {
+        throw NSError(domain: "Engineer", code: 1, userInfo: [
+            NSLocalizedDescriptionKey: "Task did not start. It may be waiting for a prerequisite or no longer queued."
+        ])
+    }
+    _ = try result.checkedText()
+    throw NSError(domain: "Engineer", code: 1, userInfo: [
+        NSLocalizedDescriptionKey: "Worker returned no task status. Refresh and check the report."
+    ])
+}
+
 private func engineerJSON<Value: Decodable>(_ command: [String]) throws -> Value {
     let text = try engineer(command)
     return try JSONDecoder().decode(Value.self, from: Data(text.utf8))
@@ -312,12 +369,17 @@ private final class TaskWindow: NSObject {
     private let queueButton = NSButton(title: "Queue", target: nil, action: nil)
     private let latest = NSPopUpButton()
     private let runButton = NSButton(title: "Run task", target: nil, action: nil)
+    private let pauseButton = NSButton(title: "Pause task", target: nil, action: nil)
+    private let cancelButton = NSButton(title: "Cancel task…", target: nil, action: nil)
     private let report = NSTextView()
     private let status = NSTextField(labelWithString: "")
     private var tasks: [TaskSummary] = []
     private var refreshing = false
+    private var dashboardGeneration = 0
     private var queuing = false
-    private var running = false
+    private var runningTaskID: String?
+    private var transitionTaskID: String?
+    private var confirmingCancellation = false
     private var reportID: String?
     private var reportStatus: String?
 
@@ -351,8 +413,14 @@ private final class TaskWindow: NSObject {
         latest.action = #selector(selectTask)
         runButton.target = self
         runButton.action = #selector(runTask)
-        runButton.setContentCompressionResistancePriority(.required, for: .horizontal)
-        runButton.isEnabled = false
+        pauseButton.target = self
+        pauseButton.action = #selector(toggleTaskPause)
+        cancelButton.target = self
+        cancelButton.action = #selector(confirmCancelTask)
+        for control in [runButton, pauseButton, cancelButton] {
+            control.setContentCompressionResistancePriority(.required, for: .horizontal)
+            control.isEnabled = false
+        }
 
         report.isEditable = false
         report.isSelectable = true
@@ -369,8 +437,9 @@ private final class TaskWindow: NSObject {
 
         let projectRow = NSStackView(views: [project, attach, mode])
         let objectiveRow = NSStackView(views: [objective, queueButton])
-        let taskRow = NSStackView(views: [latest, refresh, runButton])
-        for row in [projectRow, objectiveRow, taskRow] {
+        let taskRow = NSStackView(views: [latest, refresh])
+        let actionRow = NSStackView(views: [runButton, pauseButton, cancelButton])
+        for row in [projectRow, objectiveRow, taskRow, actionRow] {
             row.orientation = .horizontal
             row.distribution = .fill
             row.spacing = 8
@@ -379,7 +448,7 @@ private final class TaskWindow: NSObject {
             control.setContentHuggingPriority(.defaultLow, for: .horizontal)
             control.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         }
-        let stack = NSStackView(views: [projectRow, objectiveRow, taskRow, scroll, status])
+        let stack = NSStackView(views: [projectRow, objectiveRow, taskRow, actionRow, scroll, status])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 10
@@ -425,10 +494,15 @@ private final class TaskWindow: NSObject {
             return
         }
         refreshing = true
+        let generation = dashboardGeneration
         DispatchQueue.global(qos: .utility).async {
             let result = Result { try engineerJSON(["dashboard"]) as TaskDashboard }
             DispatchQueue.main.async {
                 self.refreshing = false
+                guard generation == self.dashboardGeneration else {
+                    self.reload(preferTask: preferTask, preferProject: preferProject)
+                    return
+                }
                 switch result {
                 case .success(let dashboard):
                     let currentProject = preferProject ?? self.project.titleOfSelectedItem
@@ -457,10 +531,36 @@ private final class TaskWindow: NSObject {
         }
     }
 
+    private func updateTaskControls() {
+        let task = selectedTask
+        let editing = transitionTaskID != nil || confirmingCancellation
+        runButton.isEnabled = task?.status == "queued" && runningTaskID == nil && !editing
+            && !tasks.contains { $0.status == "running" }
+        let canChange = task != nil && task?.id != runningTaskID && !editing
+            && (task?.status == "queued" || task?.status == "paused")
+        pauseButton.title = task?.status == "paused" ? "Resume task" : "Pause task"
+        pauseButton.isEnabled = canChange
+        cancelButton.isEnabled = canChange
+    }
+
+    // Update the local dashboard immediately after a command acknowledges a new status.
+    private func reflect(_ receipt: TaskReceipt) {
+        dashboardGeneration += 1
+        guard let index = tasks.firstIndex(where: { $0.id == receipt.id }) else {
+            updateTaskControls()
+            return
+        }
+        let task = tasks[index]
+        tasks[index] = TaskSummary(id: task.id, project: task.project, objective: task.objective,
+                                   status: receipt.status)
+        let title = task.objective.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        latest.item(at: index)?.title = "\(task.project) · \(receipt.status) · \(title) · \(task.id)"
+        updateReport()
+    }
+
     private func updateReport(force: Bool = false) {
-        let selected = selectedTask
-        runButton.isEnabled = selected?.status == "queued" && !running && !tasks.contains { $0.status == "running" }
-        guard let task = selected else {
+        updateTaskControls()
+        guard let task = selectedTask else {
             report.string = project.numberOfItems == 0 ? "Add a Git project to get started." : "Queue a task to see it here."
             reportID = nil
             reportStatus = nil
@@ -481,6 +581,27 @@ private final class TaskWindow: NSObject {
                     self.report.string = error.localizedDescription
                     self.reportStatus = nil
                 }
+            }
+        }
+    }
+
+    func selfTestTaskControls() throws {
+        for (phase, run, lifecycle) in [
+            ("queued", true, true), ("paused", false, true), ("running", false, false),
+            ("cancelled", false, false), ("blocked", false, false), ("verified", false, false)
+        ] {
+            let fixture = TaskSummary(id: "fixture", project: "demo", objective: "Check", status: phase)
+            tasks = [fixture]
+            latest.removeAllItems()
+            latest.addItem(withTitle: phase)
+            latest.selectItem(at: 0)
+            updateTaskControls()
+            if runButton.isEnabled != run || pauseButton.isEnabled != lifecycle
+                || cancelButton.isEnabled != lifecycle
+                || (pauseButton.title == "Resume task") != (phase == "paused") {
+                throw NSError(domain: "Engineer", code: 1, userInfo: [
+                    NSLocalizedDescriptionKey: "Unexpected Mini task controls for \(phase)."
+                ])
             }
         }
     }
@@ -515,9 +636,8 @@ private final class TaskWindow: NSObject {
         queuing = true
         queueButton.isEnabled = false
         let taskMode = ["edit", "inspect", "manage"][mode.indexOfSelectedItem]
-        struct Queued: Decodable { let id: String }
         DispatchQueue.global(qos: .userInitiated).async {
-            let result = Result { try engineerJSON(["queue", "--mode", taskMode, "--", project, text]) as Queued }
+            let result = Result { try engineerJSON(["queue", "--mode", taskMode, "--", project, text]) as TaskReceipt }
             DispatchQueue.main.async {
                 self.queuing = false
                 self.queueButton.isEnabled = self.project.numberOfItems > 0
@@ -526,7 +646,8 @@ private final class TaskWindow: NSObject {
                     if self.objective.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) == text {
                         self.objective.stringValue = ""
                     }
-                    self.status.stringValue = "Queued. Select Run task to start it."
+                    self.status.stringValue = task.queueMessage
+                    self.reflect(task)
                     self.reload(preferTask: task.id)
                 case .failure(let error): self.status.stringValue = error.localizedDescription
                 }
@@ -534,18 +655,71 @@ private final class TaskWindow: NSObject {
         }
     }
 
-    @objc private func runTask() {
-        guard !running, let task = selectedTask, task.status == "queued" else { return }
-        running = true
-        runButton.isEnabled = false
-        status.stringValue = "Running \(task.id)…"
+    @objc private func toggleTaskPause() {
+        guard let task = selectedTask,
+              task.status == "queued" || task.status == "paused" else { return }
+        transition(task.status == "paused" ? "resume" : "pause", task: task)
+    }
+
+    @objc private func confirmCancelTask() {
+        guard cancelButton.isEnabled, let task = selectedTask else { return }
+        confirmingCancellation = true
+        updateTaskControls()
+        let alert = NSAlert()
+        alert.messageText = "Cancel this task?"
+        alert.informativeText = "The task will stay in your history but will no longer run."
+        alert.addButton(withTitle: "Keep task")
+        alert.addButton(withTitle: "Cancel task")
+        alert.buttons[1].hasDestructiveAction = true
+        alert.beginSheetModal(for: panel) { response in
+            self.confirmingCancellation = false
+            self.updateTaskControls()
+            if response == .alertSecondButtonReturn { self.transition("cancel", task: task) }
+        }
+    }
+
+    private func transition(_ action: String, task: TaskSummary) {
+        guard transitionTaskID == nil, runningTaskID != task.id else { return }
+        transitionTaskID = task.id
+        updateTaskControls()
         DispatchQueue.global(qos: .userInitiated).async {
-            let result = Result { try engineer(["run", task.id]) }
+            let result = Result { try engineerJSON([action, task.id]) as TaskReceipt }
             DispatchQueue.main.async {
-                self.running = false
+                self.transitionTaskID = nil
                 switch result {
-                case .success: self.status.stringValue = "Run finished. Review the report below."
-                case .failure: self.status.stringValue = "Run stopped. Check the task report or wait for an active worker."
+                case .success(let receipt):
+                    switch receipt.status {
+                    case "paused": self.status.stringValue = "Task paused."
+                    case "queued": self.status.stringValue = "Task resumed and queued."
+                    case "cancelled": self.status.stringValue = "Task cancelled."
+                    default: self.status.stringValue = "Task status: \(receipt.status)."
+                    }
+                    self.reflect(receipt)
+                case .failure(let error):
+                    self.status.stringValue = error.localizedDescription
+                    self.updateTaskControls()
+                }
+                self.reload()
+            }
+        }
+    }
+
+    @objc private func runTask() {
+        guard runButton.isEnabled, let task = selectedTask else { return }
+        runningTaskID = task.id
+        updateTaskControls()
+        status.stringValue = "Starting \(task.id)…"
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = Result { try runReceipt(task.id) }
+            DispatchQueue.main.async {
+                self.runningTaskID = nil
+                switch result {
+                case .success(let receipt):
+                    self.status.stringValue = receipt.runMessage
+                    self.reflect(receipt)
+                case .failure(let error):
+                    self.status.stringValue = error.localizedDescription
+                    self.updateTaskControls()
                 }
                 self.reload()
             }
@@ -792,11 +966,11 @@ if CommandLine.arguments.count == 3 && CommandLine.arguments[1] == "--render-pos
         exit(1)
     }
     do {
-        _ = TaskWindow()
+        try TaskWindow().selfTestTaskControls()
         _ = try engineer(["history"])
         _ = try engineer(["activity"])
         let board: TaskDashboard = try engineerJSON(["dashboard"])
-        print("Engineer Mini loaded seven task indicators and the dashboard (\(board.projects.count) projects).")
+        print("Engineer Mini checked task controls, seven task indicators, and the dashboard (\(board.projects.count) projects).")
     }
     catch { FileHandle.standardError.write(Data(error.localizedDescription.utf8)); exit(1) }
 } else {

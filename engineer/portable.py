@@ -214,6 +214,27 @@ def copy_model(source, destination, tag):
     return {"model": tag, "copied_bytes": copied, "manifest": str(output)}
 
 
+def install_windows(destination):
+    """Install a stationary Windows launcher and module without starting a worker."""
+    destination = destination.expanduser().absolute()
+    if destination.exists() or destination.is_symlink():
+        raise ValueError("Choose a new toolkit directory; no Windows install was replaced")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    origin = Path(__file__).resolve().parents[1]
+    with TemporaryDirectory(prefix=".local-engineer-", dir=destination.parent) as temp:
+        stage = Path(temp) / "toolkit"
+        stage.mkdir()
+        shutil.copytree(origin / "engineer", stage / "engineer",
+                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        shutil.copy2(origin / "start-windows.cmd", stage / "engineer.cmd")
+        shutil.copy2(origin / "install-windows-worker.ps1", stage / "install-windows-worker.ps1")
+        shutil.copy2(origin / "README.md", stage / "README.md")
+        if destination.exists() or destination.is_symlink():
+            raise ValueError("Another toolkit appeared at the destination; nothing was overwritten")
+        stage.rename(destination)
+    return {"launcher": str(destination / "engineer.cmd"), "startup_worker_installed": False}
+
+
 def install_usb(volume, model_source, tag=None, min_free=12_000_000_000):
     volume = volume.resolve(strict=True)
     if not volume.is_dir():
