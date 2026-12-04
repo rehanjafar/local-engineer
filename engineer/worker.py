@@ -75,6 +75,8 @@ def run(store, task_id=None, *, loader=models.installed, generator=models.genera
                 outcome = checks.verify(root, base, {}, contracts, project["image"], Path(temp))
             result = {"verification": outcome}
             status = {"passed": "verified", "failed": "failed"}.get(outcome["status"], "blocked")
+            if status == "blocked":
+                result["error"] = outcome.get("reason", "No checks registered. Re-register with --check and a verifier.")
         elif task["mode"] == "manage":
             rows = loader()
             choice = models.select(rows, task["model"])
@@ -123,6 +125,7 @@ def run(store, task_id=None, *, loader=models.installed, generator=models.genera
                 status = "completed"
             elif not edits:
                 status = "blocked"
+                result["error"] = "Model did not produce an applicable edit. Review the findings and narrow the objective."
             else:
                 if contracts:
                     result["phase"] = "checking"

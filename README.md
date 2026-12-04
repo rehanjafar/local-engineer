@@ -1,8 +1,10 @@
 # Local Engineer
 
-Run a queue of scoped software maintenance tasks against committed versions of your repositories. Ollama supplies the model. The worker writes a Git patch for you to review and can run configured checks through Docker or the restricted macOS runner. Python 3.11+ and Git are required. There are no Python package dependencies.
+Local Engineer is an experimental local-first maintenance CLI. It queues tasks against Git commits and asks a local Ollama model to suggest edits. When the model produces a valid edit, the worker exports a Git patch for review. It does not apply the patch to your working tree. Python 3.11+ and Git are required. The CLI has no Python package dependencies.
 
-The Windows worker can run at sign-in. The Mac Mini provides chat and a task panel. Encrypted checkpoints can carry work and optional recent chat between machines.
+The CLI test suite exercises the queue, the local HTTP request, diff generation and application, review, and checkpoint restore with an Ollama test fixture. That fixture does not test model quality or performance. Before relying on a model, use `model-smoke` and try a small task in a disposable repository, then inspect the resulting diff. Docker, the restricted macOS verifier, and the native Mac/Windows interfaces need separate checks on a supported host.
+
+Optional extras include a Windows worker that runs at sign-in, a Mac Mini with chat and a task panel, and encrypted checkpoints for carrying work and optional recent chat between machines.
 
 Install the Mini with `./install-mini.command` on macOS 14 or later with the Swift
 toolchain available. Open **Engineer Mini** from your user Applications folder.
@@ -24,9 +26,9 @@ ollama list
 ./start-macos.command model-smoke qwen3.5:9b gpt-oss:20b
 ```
 
-Use Qwen3.5 9B as the initial default. Select GPT-OSS explicitly with `queue … --model gpt-oss:20b` to compare it on the same work. The smoke check measures connectivity and basic JSON output. Compare successful patches and review time on real project tasks before changing defaults.
+The default selects the first installed model on the built-in preference list, starting with Qwen3.5 9B. Pass `--model TAG` to select a model shown by `ollama list`. The smoke check measures connectivity and a basic JSON response, not the quality of proposed patches. If you run a second local Ollama server, set `ENGINEER_OLLAMA_PORT` to its port; the host remains `127.0.0.1`.
 
-Optional additional models are `ollama pull mimo-v2.6:9b` for a coding challenger and `ollama pull qwen3.5:4b` for lower-memory work. Downloads are separate from running tasks. The worker only connects to loopback and does not pull models or fall back to a hosted provider.
+Model downloads are separate from running tasks. The worker does not pull models or fall back to a hosted provider. Start Ollama in local-only mode if you want the server itself to stay offline.
 
 ```sh
 python3 -m engineer register my-app /path/to/repo
@@ -49,12 +51,12 @@ For a trusted project, register a check and an already installed Docker image. T
 
 ```sh
 python3 -m engineer register my-app /path/to/repo --image python:3.12-slim \
-  --check '["python","-m","unittest","discover"]'
+  --check '["python","-m","unittest","discover","-s","tests"]'
 ```
 
 Use only check commands and images you control. The verifier mounts a disposable repository snapshot read-only and executes without a network or host credentials. Use `/tmp` for disposable output. For Node or Playwright, supply an image with the pinned project tools, dependencies and browser already installed, and configure a check suited to that image. Git submodules, symlinks, huge repositories and checks that require writing in the source tree can need a separate setup.
 
-The report includes the check output for the base commit and the proposed patch. A passing candidate check marks a patch `verified`. Review whether the configured checks cover the stated task. When checks are missing or unavailable, the patch is marked `review`. Test or syntax failures do not count as verified. Checks run only from the list registered by the user. Model output provides source edits and a summary, never a command to execute.
+The report includes the check output for the base commit and the proposed patch. A passing candidate check marks a patch `verified`. That status only means the configured check commands exited successfully. Confirm that your commands actually discover tests and cover the stated task. When checks are missing or unavailable, the patch is marked `review`. Test or syntax failures do not count as verified. Checks run only from the list registered by the user. Model output provides source edits and a summary, never a command to execute.
 
 ## USB handoff
 
@@ -81,7 +83,7 @@ To pack a model explicitly, use `python3 -m engineer copy-model mimo-v2.6:9b /pa
 
 Queue identical tasks and base commits with two explicit `--model` tags. Compare check results, patch quality and human review time. Record time spent on corrections before deciding which model to use by default. You can compare a compatible modified model the same way. The application does not download or modify model weights during task runs.
 
-Run `python3 -B -m unittest discover -s tests -v` to exercise the patch workflow, recovery, rejection of invalid paths and checkpoint integrity. The fixture uses a simulated model response. Live inference and Docker need separate host checks.
+Run `python3 -B -m unittest discover -s tests -v` for the offline regression suite. It runs the real CLI with a loopback HTTP fixture and disposable Git repositories. The encrypted checkpoint test requires `age`; live Ollama inference and Docker verification are separate checks.
 
 ## MacBook workflows
 

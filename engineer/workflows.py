@@ -128,6 +128,8 @@ def markdown(row):
         lines.extend(["", "Some specialist work or synthesis was unavailable. Review the reports above."])
     if verification:
         lines.extend(["", "## Verification", "", verification["status"]])
+        if verification.get("reason") and verification["reason"] != result.get("error"):
+            lines.extend(["", verification["reason"]])
         for phase in ("baseline", "checks"):
             for i, entry in enumerate(verification.get(phase, []), 1):
                 output = entry.get("output", "")

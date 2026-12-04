@@ -1,5 +1,6 @@
 import json
 import math
+import os
 import time
 from urllib import request, error
 
@@ -13,22 +14,52 @@ class NoRedirect(request.HTTPRedirectHandler):
         return None
 
 
+def endpoint():
+    # A different local port supports a second local server or an isolated test.
+    # The host and scheme deliberately cannot be set by environment variables.
+    try:
+        port = int(os.environ.get("ENGINEER_OLLAMA_PORT", "11434"))
+        if not 1 <= port <= 65535:
+            raise ValueError
+    except ValueError:
+        raise ValueError("ENGINEER_OLLAMA_PORT must be an integer from 1 to 65535") from None
+    return f"http://127.0.0.1:{port}"
+
+
 def call(path, data=None, timeout=5):
+    origin = endpoint()
     client = request.build_opener(request.ProxyHandler({}), NoRedirect())
-    req = request.Request("http://127.0.0.1:11434" + path,
+    req = request.Request(origin + path,
                           None if data is None else json.dumps(data).encode(),
                           {"Content-Type": "application/json"})
     try:
         with client.open(req, timeout=timeout) as response:
-            return json.loads(response.read(3_000_000))
-    except error.URLError as exc:
-        raise ValueError(f"Local Ollama request failed: {exc}") from exc
+            raw = response.read(3_000_001)
+    except (error.URLError, TimeoutError) as exc:
+        raise ValueError(f"Local Ollama request failed at {origin}: {exc}. "
+                         "Confirm the local Ollama server is running.") from exc
+    if len(raw) > 3_000_000:
+        raise ValueError("Local Ollama response exceeded the limit")
+    try:
+        parsed = json.loads(raw)
+    except (ValueError, UnicodeError) as exc:
+        raise ValueError("Local Ollama returned invalid JSON") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError("Local Ollama returned an unexpected response")
+    return parsed
 
 
 def installed():
-    rows = call("/api/tags").get("models", [])
-    return {row["name"]: row for row in rows if row.get("name") and row.get("size", 0) > 0
-            and not row.get("remote_host") and "cloud" not in row["name"].lower()}
+    rows = call("/api/tags").get("models")
+    if not isinstance(rows, list):
+        raise ValueError("Local Ollama did not return a model list")
+    return {
+        row["name"]: row for row in rows
+        if isinstance(row, dict)
+        and isinstance(row.get("name"), str) and row["name"]
+        and type(row.get("size")) is int and row["size"] > 0
+        and not row.get("remote_host") and "cloud" not in row["name"].lower()
+    }
 
 
 def select(rows, requested=None):
@@ -56,10 +87,14 @@ def generate(model, system, payload, timeout=180, *, context=8192, keep_alive="1
     answer = call("/api/chat", body, timeout=timeout)
     if not answer.get("done") or answer.get("done_reason") == "length":
         raise ValueError("Local model returned an incomplete response")
-    content = answer["message"]["content"]
-    if not content.strip():
+    message = answer.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    if not isinstance(content, str) or not content.strip():
         raise ValueError("Local model returned no visible answer")
-    result = json.loads(content)
+    try:
+        result = json.loads(content)
+    except ValueError as exc:
+        raise ValueError("Local model returned invalid JSON") from exc
     if not isinstance(result, dict):
         raise ValueError("Local model did not return a JSON object")
     return result
