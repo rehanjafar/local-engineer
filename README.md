@@ -19,8 +19,9 @@ python3 -m engineer workbench /path/to/repo
 On Windows use `start-windows.cmd workbench C:\path\to\repo`. Leave out the path to select a registered project or attach a checkout from the workbench.
 
 - **n** creates a task and shows the available local Ollama models. Choose inspect for read-only work, edit for a review patch, or check to run configured checks.
-- **r** runs the selected job. **v** opens its summary, check status and patch location. The workbench never applies a patch.
-- **p** pauses or resumes queued work; **c** confirms cancellation; **k** retries a blocked, failed or review task. Use the separate `recover --worker-stopped` command after a hard kill.
+- **r** runs the selected job. **v** opens its summary, check status and patch location. **d** previews up to 160 lines of the checksum-verified diff without leaving the terminal. Open the patch file for the rest. Neither command applies the patch.
+- **j** switches the active project; **f** toggles between all recent tasks and the selected project’s own recent tasks.
+- **p** pauses or resumes queued work; **c** confirms cancellation; **k** retries a blocked, failed or review task. Retrying a task in review asks before replacing its current report. Use the separate `recover --worker-stopped` command after a hard kill.
 - **m** checks which models are available. **q** exits. Commands are typed and confirmed with Enter, so this also works in plain terminals and over SSH.
 
 The workbench uses the same queue and status as the Mini and the scriptable commands below. It works without extra Python packages. Attaching a project does not configure a verifier; use `register --check` and a verifier before trusting a task's checks.
