@@ -1,12 +1,13 @@
 """A dependency-free, keyboard-first terminal for the Local Engineer queue."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
 import sys
 import unicodedata
 
-from . import models, portable, repo, worker
+from . import models, repo, worker
 from .store import Store
 
 LABELS = {
@@ -15,7 +16,12 @@ LABELS = {
     "completed": "Completed", "blocked": "Blocked", "failed": "Failed",
     "cancelled": "Cancelled",
 }
-MENU = "n New task   r Run   v Review   p Pause/resume   c Cancel   k Recover   a Add project   m Models   q Quit"
+MENU = (
+    "n New task  r Run  v Review  d Diff  p Pause/resume  c Cancel  k Recover\n"
+    "j Pick project  a Add project  f Filter queue  m Models  q Quit"
+)
+PREVIEW_LIMIT = 160
+PATCH_LIMIT = 2_000_000
 
 
 def printable(value):
@@ -30,6 +36,7 @@ class Workbench:
         self.source = source
         self.target = target
         self.active = active
+        self.filter_project = False
         self.color = target.isatty() and os.environ.get("TERM") not in (None, "dumb") and "NO_COLOR" not in os.environ
 
     def write(self, value=""):
@@ -119,7 +126,23 @@ class Workbench:
         self.write(f"{LABELS.get(row['status'], row['status'])}: {task_id} at {base[:8]}")
         self.write("Choose r to run it or v to read its report.")
 
-    def review(self, task_id):
+    def checked_patch(self, data):
+        name = data["patch"]
+        directory = (self.store.home / "patches").resolve()
+        if not isinstance(name, str) or not name or Path(name).name != name or name in {".", ".."}:
+            raise ValueError("The stored patch has an invalid filename.")
+        patch = directory / name
+        if patch.is_symlink() or not patch.is_file():
+            raise ValueError("The stored patch is missing or is not a regular file.")
+        with patch.open("rb") as stream:
+            contents = stream.read(PATCH_LIMIT + 1)
+        if len(contents) > PATCH_LIMIT:
+            raise ValueError("The stored patch exceeds the workbench preview size limit.")
+        if hashlib.sha256(contents).hexdigest() != data.get("sha256"):
+            raise ValueError("The stored patch checksum has changed.")
+        return patch, contents
+
+    def review(self, task_id, *, diff=False):
         rows = self.store.tasks(task_id)
         if not rows:
             raise ValueError(f"Unknown task: {task_id}")
@@ -136,13 +159,21 @@ class Workbench:
             if checks.get("reason") and checks["reason"] != data.get("error"):
                 self.write(checks["reason"])
         if data.get("patch"):
-            name = data["patch"]
-            patch = self.store.home / "patches" / name
-            if patch.parent != self.store.home / "patches" or portable.file_digest(patch) != data["sha256"]:
-                raise ValueError("The stored patch is missing or its checksum has changed.")
+            patch, contents = self.checked_patch(data)
             self.write("Patch (not applied):")
             self.write(f"  {patch}")
+            if diff:
+                # Verify and display the same bytes. Terminal output is never executed.
+                lines = contents.decode("utf-8", errors="replace").split("\n")
+                for line in lines[:PREVIEW_LIMIT]:
+                    self.write(line.rstrip("\r"))
+                if len(lines) > PREVIEW_LIMIT:
+                    self.write(f"Preview limited to {PREVIEW_LIMIT} lines. Open the patch file for the rest.")
+            else:
+                self.write("  Choose d to preview the diff here.")
             self.write(f"  For the full report: engineer review {task_id} --markdown")
+        elif diff:
+            self.write("This task has no patch to preview.")
 
     def task_id(self, rows):
         answer = self.read("Task number or ID (Enter to go back): ")
@@ -162,9 +193,11 @@ class Workbench:
         self.title("Local Engineer / Workbench")
         self.write("Tasks are pinned to Git commits. This screen never applies patches.")
         while True:
-            rows = self.store.dashboard()["tasks"]
+            scope = self.active if self.filter_project else None
+            rows = self.store.dashboard(project=scope)["tasks"]
             self.write()
             self.title("Recent tasks")
+            self.write(f"Project: {self.active or 'none'}  |  Queue: {scope or 'all projects'}")
             for index, row in enumerate(rows, 1):
                 objective = " ".join(row["objective"].split())
                 self.write(f" {index:>2}. {LABELS.get(row['status'], row['status'])} · {row['project']} · {objective} [{row['id']}]")
@@ -181,13 +214,21 @@ class Workbench:
                     directory = self.read("Git checkout path [.]: ") or str(Path.cwd())
                     self.attach(directory)
                     continue
+                if action == "j":
+                    self.active = self.project()
+                    continue
+                if action == "f":
+                    if not self.filter_project and not self.active:
+                        self.active = self.project()
+                    self.filter_project = not self.filter_project
+                    continue
                 if action == "m":
                     self.show_models()
                     continue
                 if action == "n":
                     self.new_task()
                     continue
-                if action not in {"r", "v", "p", "c", "k"}:
+                if action not in {"r", "v", "d", "p", "c", "k"}:
                     raise ValueError("Choose one of the commands above.")
                 task_id = self.task_id(rows)
                 if task_id is None:
@@ -206,8 +247,13 @@ class Workbench:
                         continue
                     self.store.change_queued(task_id, "cancel")
                 elif action == "k":
+                    current = self.store.tasks(task_id)
+                    if current and current[0]["status"] == "review":
+                        choice = self.read("Retry this task and replace its current review report? [y/N]: ")
+                        if choice.lower() not in {"y", "yes"}:
+                            continue
                     self.store.recover(task_id)
-                self.review(task_id)
+                self.review(task_id, diff=action == "d")
             except EOFError:
                 return 0
             except ValueError as error:

@@ -217,12 +217,13 @@ class Store:
                 "SELECT id,project,base,objective,status,result,depends,updated FROM tasks "
                 "WHERE (? IS NULL OR id=?) ORDER BY created DESC", (task_id, task_id))]
 
-    def dashboard(self):
+    def dashboard(self, project=None):
         with self.db() as db:
             projects = [row["name"] for row in db.execute("SELECT name FROM projects WHERE path <> '' ORDER BY name")]
             tasks = [dict(row) for row in db.execute(
                 "SELECT id,project,substr(objective,1,120) AS objective,status FROM tasks "
-                "ORDER BY created DESC LIMIT 20")]
+                "WHERE (? IS NULL OR project=?) ORDER BY created DESC LIMIT 20",
+                (project, project))]
         return {"projects": projects, "tasks": tasks}
 
     def recover(self, task_id, force=False):
