@@ -8,7 +8,7 @@ import sys
 import time
 import zipfile
 
-from . import activity, assistant, evaluate, macos, memory, models, portable, repo, worker, workflows
+from . import activity, assistant, evaluate, macos, memory, models, portable, repo, worker, workbench, workflows
 from .store import Store, WorkerBusy, home
 
 
@@ -16,6 +16,8 @@ def parser():
     cli = argparse.ArgumentParser(description="Local engineering tasks and portable checkpoints")
     sub = cli.add_subparsers(dest="command", required=True)
     sub.add_parser("doctor")
+    ui = sub.add_parser("workbench", help="Open the interactive terminal project and task dashboard")
+    ui.add_argument("directory", nargs="?", type=Path, help="A Git checkout to attach and select")
     sub.add_parser("activity", help="Show the Mini’s current activity")
     sub.add_parser("dashboard", help="List configured projects and recent tasks for the Mini")
     sub.add_parser("history", help="Show recent assistant conversations")
@@ -145,6 +147,8 @@ def doctor():
 def main():
     args = parser().parse_args()
     command = args.command
+    if command == "workbench":
+        return workbench.main(args.directory)
     if command == "activity":
         print(activity.current())
         return 0
