@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import signal
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -12,7 +13,7 @@ from tempfile import TemporaryDirectory
 from typing import Any
 from uuid import uuid4
 
-from . import checks, manager, manifest, models, repo
+from . import checks, dataset, manager, manifest, models, repo
 from .store import Store
 
 DEFAULT_MAX_REPAIRS = 2
@@ -227,21 +228,63 @@ def _invoke_generator(
     return raw, None
 
 
+def _peak_rss_mb() -> float | None:
+    if os.name != "posix":
+        return None
+    try:
+        import resource
+
+        raw = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        # macOS reports ru_maxrss in bytes; Linux reports KiB.
+        divisor = 1024 * 1024 if sys.platform == "darwin" else 1024
+        return round(raw / divisor, 2)
+    except (ImportError, OSError):
+        return None
+
+
 def _aggregate_telemetry(samples: Sequence[dict[str, Any]]) -> dict[str, Any]:
     if not samples:
-        return {}
+        rss = _peak_rss_mb()
+        return {"peak_rss_mb": rss} if rss is not None else {}
     prompt_tokens = sum(s["prompt_eval_count"] for s in samples if isinstance(s.get("prompt_eval_count"), int))
     eval_tokens = sum(s["eval_count"] for s in samples if isinstance(s.get("eval_count"), int))
+    prompt_ns_vals = [
+        s["prompt_eval_duration_ns"]
+        for s in samples
+        if isinstance(s.get("prompt_eval_duration_ns"), int) and s["prompt_eval_duration_ns"] >= 0
+    ]
+    load_ns_vals = [
+        s["load_duration_ns"]
+        for s in samples
+        if isinstance(s.get("load_duration_ns"), int) and s["load_duration_ns"] >= 0
+    ]
     eval_ns = sum(s["eval_duration_ns"] for s in samples if isinstance(s.get("eval_duration_ns"), int))
     total_ns = sum(s["total_duration_ns"] for s in samples if isinstance(s.get("total_duration_ns"), int))
     tok_s = round(eval_tokens / (eval_ns / 1_000_000_000), 2) if eval_tokens and eval_ns > 0 else None
+    ttft_ms = (
+        round((sum(prompt_ns_vals) / len(prompt_ns_vals)) / 1_000_000, 2)
+        if prompt_ns_vals
+        else None
+    )
+    first_prompt_ns = prompt_ns_vals[0] if prompt_ns_vals else None
+    first_load_ns = load_ns_vals[0] if load_ns_vals else 0
+    cold_ttft_ms = (
+        round((first_prompt_ns + first_load_ns) / 1_000_000, 2)
+        if first_prompt_ns is not None
+        else None
+    )
     return {
         "calls": len(samples),
         "prompt_eval_count": prompt_tokens or None,
         "eval_count": eval_tokens or None,
+        "prompt_eval_duration_ns": sum(prompt_ns_vals) if prompt_ns_vals else None,
+        "load_duration_ns": sum(load_ns_vals) if load_ns_vals else None,
         "eval_duration_ns": eval_ns or None,
         "total_duration_ns": total_ns or None,
+        "ttft_ms": ttft_ms,
+        "cold_ttft_ms": cold_ttft_ms,
         "tokens_per_sec": tok_s,
+        "peak_rss_mb": _peak_rss_mb(),
     }
 
 
@@ -309,6 +352,8 @@ def _run_locked(
     final_schema_attempts: int | None = None
     final_repair_iterations: int | None = None
     final_repair_history: list[dict[str, Any]] = []
+    trajectory_attempts: list[dict[str, Any]] = []
+    final_response_obj: dict[str, Any] | None = None
     final_verification: dict[str, Any] | None = None
     repair_budget = _max_repairs(max_repairs)
     try:
@@ -404,8 +449,12 @@ def _run_locked(
             patch_apply_ok = False
             repair_history: list[dict[str, Any]] = []
 
+            attempt_counter = 0
+            initial_answer: dict[str, Any] | None = None
             for attempt in range(MAX_SCHEMA_RETRIES + 1):
                 schema_attempts = attempt + 1
+                attempt_counter += 1
+                raw_answer: dict[str, Any] | None = None
                 try:
                     answer, tel = _invoke_generator(
                         generator,
@@ -416,6 +465,7 @@ def _run_locked(
                         temperature=temperature,
                         seed=seed,
                     )
+                    raw_answer = answer
                     if tel:
                         telemetry_samples.append(tel)
                     raw_summary = answer.get("summary")
@@ -436,10 +486,31 @@ def _run_locked(
                         if edits:
                             patch = stage_only(root, base, edits)
                             patch_apply_ok = True
+                    initial_answer = answer
+                    final_response_obj = answer
                     break
                 except (ValueError, KeyError, SyntaxError) as exc:
+                    err_text = str(exc)[:500]
+                    err_type = dataset.classify_failure("parse_or_apply", error=err_text)
                     repair_history.append(
-                        {"stage": "parse_or_apply", "attempt": schema_attempts, "error": str(exc)[:500]}
+                        {
+                            "stage": "parse_or_apply",
+                            "attempt": schema_attempts,
+                            "error_type": err_type,
+                            "error": err_text,
+                        }
+                    )
+                    trajectory_attempts.append(
+                        {
+                            "attempt": attempt_counter,
+                            "stage": "parse_or_apply",
+                            "response": raw_answer,
+                            "diff": None,
+                            "error_type": err_type,
+                            "error_detail": err_text,
+                            "check_exits": [],
+                            "passed": False,
+                        }
                     )
                     if attempt >= MAX_SCHEMA_RETRIES:
                         raise
@@ -466,12 +537,40 @@ def _run_locked(
                 patch_apply_ok = True
                 repair_iterations = 0
                 first_verification = verification
+                init_checks = [c for c in verification.get("checks", []) if isinstance(c, dict)]
+                init_exits = [c.get("exit") for c in init_checks]
+                init_passed = verification.get("status") == "passed"
+                init_err_out = "\n".join(str(c.get("output", ""))[-1000:] for c in init_checks if c.get("exit") != 0)
+                init_timed_out = any(bool(c.get("timed_out")) or c.get("exit") is None for c in init_checks)
+                trajectory_attempts.append(
+                    {
+                        "attempt": attempt_counter,
+                        "stage": "initial",
+                        "response": initial_answer,
+                        "diff": patch.decode("utf-8", errors="replace")[:8000],
+                        "error_type": (
+                            None
+                            if init_passed or verification.get("status") != "failed"
+                            else dataset.classify_failure(
+                                "initial",
+                                check_exits=init_exits,
+                                timed_out=init_timed_out,
+                                output=init_err_out,
+                            )
+                        ),
+                        "error_detail": init_err_out[:1200] if not init_passed else None,
+                        "check_exits": init_exits,
+                        "passed": init_passed,
+                    }
+                )
 
                 for repair_idx in range(1, repair_budget + 1):
                     failures = repair_details(verification)
                     if not failures:
                         break
                     repair_iterations = repair_idx
+                    attempt_counter += 1
+                    revised_raw: dict[str, Any] | None = None
                     try:
                         retry_payload = {
                             **payload,
@@ -493,6 +592,7 @@ def _run_locked(
                             temperature=temperature,
                             seed=seed,
                         )
+                        revised_raw = revised
                         if tel:
                             telemetry_samples.append(tel)
                         revised_edits = repo.changes(
@@ -513,7 +613,25 @@ def _run_locked(
                             note = "Model did not propose a distinct in-scope repair"
                             result["repair_note"] = note
                             repair_history.append(
-                                {"stage": "repair", "attempt": repair_idx, "applied": False, "error": note}
+                                {
+                                    "stage": "repair",
+                                    "attempt": repair_idx,
+                                    "applied": False,
+                                    "error_type": "schema_error",
+                                    "error": note,
+                                }
+                            )
+                            trajectory_attempts.append(
+                                {
+                                    "attempt": attempt_counter,
+                                    "stage": "repair",
+                                    "response": revised_raw,
+                                    "diff": None,
+                                    "error_type": "schema_error",
+                                    "error_detail": note,
+                                    "check_exits": [],
+                                    "passed": False,
+                                }
                             )
                             break
 
@@ -527,31 +645,80 @@ def _run_locked(
                             project["image"],
                             timeout=check_timeout,
                         )
+                        rev_checks = [c for c in revised_verification.get("checks", []) if isinstance(c, dict)]
+                        rev_exits = [c.get("exit") for c in rev_checks]
+                        rev_passed = revised_verification.get("status") == "passed"
+                        rev_timed_out = any(
+                            bool(c.get("timed_out")) or c.get("exit") is None for c in rev_checks
+                        )
+                        rev_err_out = "\n".join(
+                            str(c.get("output", ""))[-1000:] for c in rev_checks if c.get("exit") != 0
+                        )
+                        rev_err_type = (
+                            None
+                            if rev_passed
+                            else dataset.classify_failure(
+                                "repair",
+                                check_exits=rev_exits,
+                                timed_out=rev_timed_out,
+                                output=rev_err_out,
+                            )
+                        )
                         repair_history.append(
                             {
                                 "stage": "repair",
                                 "attempt": repair_idx,
                                 "applied": True,
                                 "status": revised_verification.get("status"),
-                                "check_exits": [c.get("exit") for c in revised_verification.get("checks", [])],
+                                "check_exits": rev_exits,
+                                **({"error_type": rev_err_type} if rev_err_type else {}),
                             }
                         )
-                        if revised_verification["status"] == "passed":
+                        trajectory_attempts.append(
+                            {
+                                "attempt": attempt_counter,
+                                "stage": "repair",
+                                "response": revised,
+                                "diff": revised_patch.decode("utf-8", errors="replace")[:8000],
+                                "error_type": rev_err_type,
+                                "error_detail": rev_err_out[:1200] if not rev_passed else None,
+                                "check_exits": rev_exits,
+                                "passed": rev_passed,
+                            }
+                        )
+                        if rev_passed:
                             result["first_attempt_verification"] = first_verification
                             patch, verification, edits = revised_patch, revised_verification, revised_edits
+                            final_response_obj = revised
                             result["summary"] = revised_summary.strip()[:6000]
                             break
                         result["repair_verification"] = revised_verification
                         patch, verification, edits = revised_patch, revised_verification, revised_edits
+                        final_response_obj = revised
                         result["summary"] = revised_summary.strip()[:6000]
                     except (ValueError, KeyError, SyntaxError, OSError) as exc:
-                        result["repair_note"] = str(exc)[:500]
+                        err_text = str(exc)[:500]
+                        err_type = dataset.classify_failure("parse_or_apply", error=err_text)
+                        result["repair_note"] = err_text
                         repair_history.append(
                             {
                                 "stage": "repair",
                                 "attempt": repair_idx,
                                 "applied": False,
-                                "error": str(exc)[:500],
+                                "error_type": err_type,
+                                "error": err_text,
+                            }
+                        )
+                        trajectory_attempts.append(
+                            {
+                                "attempt": attempt_counter,
+                                "stage": "repair",
+                                "response": revised_raw,
+                                "diff": None,
+                                "error_type": err_type,
+                                "error_detail": err_text,
+                                "check_exits": [],
+                                "passed": False,
                             }
                         )
 
@@ -592,6 +759,14 @@ def _run_locked(
         result["telemetry"] = aggregated_telemetry
     elapsed = round(time.monotonic() - started, 2)
     result["seconds"] = elapsed
+    trajectory_block: dict[str, Any] | None = None
+    if system_prompt is not None and initial_payload is not None:
+        trajectory_block = {
+            "system_prompt": system_prompt,
+            "task_prompt": json.dumps(initial_payload, sort_keys=True, ensure_ascii=True)[:24_000],
+            "final_response": final_response_obj,
+            "attempts": trajectory_attempts,
+        }
     run_manifest = manifest.build_manifest(
         task=task,
         base_commit=base,
@@ -623,6 +798,7 @@ def _run_locked(
         telemetry=aggregated_telemetry,
         seconds=elapsed,
         error=result.get("error"),
+        trajectory=trajectory_block,
     )
     manifest_name = f'{task["id"]}-{task["token"]}.manifest.json'
     _, manifest_sha = manifest.save_manifest(store.home, manifest_name, run_manifest)

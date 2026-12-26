@@ -16,6 +16,7 @@ from . import (
     activity,
     assistant,
     checks,
+    dataset,
     evaluate,
     macos,
     manifest,
@@ -145,6 +146,24 @@ def parser() -> argparse.ArgumentParser:
     )
     replay_cmd.add_argument("--repo", type=Path, help="Override repository path for standalone manifest files")
     replay_cmd.add_argument("--check-timeout", type=float, default=None, help="Per-check timeout in seconds")
+    ds = sub.add_parser("dataset", help="Build leakage-checked SFT/DPO datasets from verified run manifests")
+    ds_sub = ds.add_subparsers(dest="dataset_command", required=True)
+    ds_build = ds_sub.add_parser("build", help="Export sft.jsonl, dpo.jsonl, and dataset_card.json")
+    ds_build.add_argument("--out", type=Path, required=True, help="Output directory for JSONL and dataset_card.json")
+    ds_build.add_argument(
+        "--manifests",
+        type=Path,
+        action="append",
+        default=[],
+        help="Additional manifest directory to scan (repeatable)",
+    )
+    ds_build.add_argument("--state", type=Path, help="Override ENGINEER_HOME state directory to scan")
+    ds_build.add_argument("--exclude-id", action="append", default=[], help="Extra task IDs to exclude")
+    ds_build.add_argument(
+        "--include-v1-fallback",
+        action="store_true",
+        help="Allow v1 manifests without stored prompts to emit minimal SFT fallback records",
+    )
     for name, description in (
         ("pause", "Keep a queued job from starting"),
         ("resume", "Put a paused job back into the queue"),
@@ -282,6 +301,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         results = models.smoke(args.models)
         emit(results)
         return int(any(row["status"] != "passed" for row in results))
+    if command == "dataset" and args.dataset_command == "build":
+        state_dir = args.state.resolve() if args.state else home()
+        card = dataset.build_dataset(
+            args.out,
+            manifests_dirs=args.manifests,
+            store_dir=state_dir,
+            extra_excluded_ids=args.exclude_id,
+            include_v1_fallback=args.include_v1_fallback,
+        )
+        emit(card)
+        return 0
     if command == "doctor":
         doctor()
         return 0

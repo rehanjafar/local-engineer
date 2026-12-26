@@ -731,3 +731,28 @@ def resolve_backend(choice: str) -> str:
             raise ValueError("The macos check backend requires macOS")
         return macos.BACKEND
     return choice
+
+
+def heldout_fingerprints() -> list[Any]:
+    """Build deterministic leakage-guard fingerprints for all held-out evaluation tasks."""
+    from . import dataset
+
+    fps = []
+    for item in SUITE:
+        if item.get("split", "heldout-test") != "heldout-test":
+            continue
+        sources: dict[str, str] = {}
+        src_name = str(item.get("source", ""))
+        if src_name:
+            if isinstance(item.get("broken"), str):
+                sources[src_name] = item["broken"]
+            if isinstance(item.get("solution"), str):
+                sources[f"solution/{src_name}"] = item["solution"]
+        fps.append(
+            dataset.build_heldout_fingerprint(
+                str(item["name"]),
+                str(item.get("objective", "")),
+                sources,
+            )
+        )
+    return fps
