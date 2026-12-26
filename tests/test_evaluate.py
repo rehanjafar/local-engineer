@@ -14,15 +14,17 @@ from engineer import evaluate
 
 class TestEvaluateHarness(unittest.TestCase):
     def test_mock_benchmark_runs_end_to_end_and_computes_metrics(self) -> None:
+        core = evaluate.select_fixtures(names=evaluate.CORE_FIXTURE_NAMES)
         report = evaluate.run_benchmark(
             [],
+            fixtures=core,
             mock=True,
             max_repairs=2,
             temperature=0.0,
             seed=42,
         )
         self.assertEqual(report["mode"], "mock")
-        self.assertEqual(len(report["config"]["tasks"]), len(evaluate.SUITE))
+        self.assertEqual(len(report["config"]["tasks"]), 7)
         leaderboard = report["leaderboard"]
         self.assertEqual(len(leaderboard), 3)
 
@@ -32,6 +34,7 @@ class TestEvaluateHarness(unittest.TestCase):
         self.assertGreater(top["repair_gain"], 0.0)
         self.assertEqual(top["patch_apply_rate"], 1.0)
         self.assertEqual(top["avg_tokens_per_sec"], 44.0)
+        self.assertEqual(top["avg_ttft_ms"], 180.0)
 
         self.assertEqual(mid["model"], "mock-coder-7b:q4_K_M")
         self.assertEqual(mid["passed"], 6)
