@@ -49,9 +49,22 @@ def parser() -> argparse.ArgumentParser:
     window.add_argument("--model")
     smoke = sub.add_parser("model-smoke", help="Test local inference and JSON output")
     smoke.add_argument("models", nargs="+")
-    bench = sub.add_parser("model-eval", help="Compare model patches on disposable Python and Node fixtures")
-    bench.add_argument("models", nargs="+")
-    bench.add_argument("--fixture", choices=[fixture["name"] for fixture in evaluate.FIXTURES])
+    bench = sub.add_parser(
+        "eval",
+        aliases=["model-eval"],
+        help="Evaluate local models across the curated coding suite and emit a Markdown/JSON leaderboard",
+    )
+    bench.add_argument("models", nargs="*", help="Installed Ollama model tags (or omit with --mock)")
+    bench.add_argument("--mock", action="store_true", help="Run deterministic offline mock profiles through the real Git/check pipeline")
+    bench.add_argument("--fixture", action="append", choices=[fixture["name"] for fixture in evaluate.SUITE], help="Filter to specific task(s)")
+    bench.add_argument("--backend", default="local", help="Check backend: local (default), macos, or a Docker image")
+    bench.add_argument("--format", choices=["markdown", "json"], default="markdown", dest="output_format")
+    bench.add_argument("--out-json", type=Path, help="Write full structured JSON benchmark report to this path")
+    bench.add_argument("--out-md", type=Path, help="Write Markdown leaderboard table to this path")
+    bench.add_argument("--max-repairs", type=int, default=worker.DEFAULT_MAX_REPAIRS)
+    bench.add_argument("--temperature", type=float, default=models.DEFAULT_TEMPERATURE)
+    bench.add_argument("--seed", type=int, default=models.DEFAULT_SEED)
+    bench.add_argument("--check-timeout", type=float, default=30.0)
     brief = sub.add_parser("brief", help="Discover stack and check commands without inference")
     brief.add_argument("directory", type=Path)
     baseline = sub.add_parser("baseline", help="Run an existing check on a trusted committed repository")
@@ -236,17 +249,35 @@ def main(argv: Sequence[str] | None = None) -> int:
     if command == "assistant":
         assistant.window(read_aloud=args.speak, model=args.model)
         return 0
-    if command == "model-eval":
-        if sys.platform != "darwin":
-            raise ValueError("This evaluation uses the macOS check runner")
-        results = []
-        for tag in args.models:
-            for fixture in evaluate.FIXTURES:
-                if args.fixture is None or args.fixture == fixture["name"]:
-                    result = evaluate.trial(fixture, tag)
-                    results.append(result)
-                    emit(result)
-        return int(not all(row["passed"] for row in results))
+    if command in {"eval", "model-eval"}:
+        selected = (
+            [f for f in evaluate.SUITE if f["name"] in set(args.fixture)]
+            if args.fixture
+            else evaluate.SUITE
+        )
+        eval_backend = evaluate.resolve_backend(args.backend)
+        report = evaluate.run_benchmark(
+            args.models,
+            fixtures=selected,
+            backend=eval_backend,
+            max_repairs=args.max_repairs,
+            temperature=args.temperature,
+            seed=args.seed,
+            mock=args.mock,
+            timeout=args.check_timeout,
+        )
+        markdown_table = evaluate.render_markdown(report)
+        if args.out_json:
+            args.out_json.parent.mkdir(parents=True, exist_ok=True)
+            args.out_json.write_text(json.dumps(report, indent=2, ensure_ascii=True) + "\n", encoding="utf-8")
+        if args.out_md:
+            args.out_md.parent.mkdir(parents=True, exist_ok=True)
+            args.out_md.write_text(markdown_table, encoding="utf-8")
+        if args.output_format == "json":
+            emit(report)
+        else:
+            print(markdown_table, end="", flush=True)
+        return 0 if any(row["passed"] > 0 for row in report["leaderboard"]) else 1
     if command == "model-smoke":
         results = models.smoke(args.models)
         emit(results)
