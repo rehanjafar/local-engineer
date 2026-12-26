@@ -16,6 +16,10 @@ dev = [
     "mypy>=1.11",
     "ruff>=0.6",
 ]
+ml = [
+    "mlx-lm>=0.21.0",
+    "huggingface-hub>=0.25.0",
+]
 
 [project.scripts]
 engineer = "engineer.__main__:cli_main"
