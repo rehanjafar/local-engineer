@@ -1,11 +1,11 @@
 import os
-from pathlib import Path
-import stat
 import shutil
+import stat
 import subprocess
-from tempfile import TemporaryDirectory
 import unittest
 import zipfile
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from engineer import memory, portable
 from engineer.store import Store

@@ -1,42 +1,56 @@
-from contextlib import closing
+from __future__ import annotations
+
 import hashlib
 import json
 import os
-from pathlib import Path
 import re
-import sqlite3
 import shutil
+import sqlite3
 import subprocess
-from uuid import uuid4
-from tempfile import TemporaryDirectory
 import zipfile
+from contextlib import closing
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Any
+from uuid import uuid4
 
 from . import memory
 from .repo import digest
-
+from .store import Store
 
 TOOLKIT_FILES = (
-    "README.md", "start-macos.command", "start-windows.cmd", "engineer-launcher",
-    "install-mini.command", "install-assistant.command", "install-windows-worker.ps1",
+    "README.md",
+    "start-macos.command",
+    "start-windows.cmd",
+    "engineer-launcher",
+    "install-mini.command",
+    "install-assistant.command",
+    "install-windows-worker.ps1",
 )
 MEMORY_FILE = r"chat-v1/[0-9]+-[0-9a-f]{32}\.json"
 
 
-def file_digest(path):
+def file_digest(path: Path) -> str:
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def age_command(*arguments, output):
+def age_command(*arguments: str, output: Any) -> None:
     executable = shutil.which("age")
     if executable is None:
         raise ValueError("Install age and add it to PATH to use encrypted checkpoints.")
-    result = subprocess.run([executable, *arguments], stdout=output)
+    result = subprocess.run([executable, *arguments], stdout=output, check=False)
     if result.returncode:
         raise ValueError("age could not complete the checkpoint operation.")
 
 
-def export(store, destination, *, recipient=None, include_history=False):
+def export(
+    store: Store,
+    destination: Path,
+    *,
+    recipient: str | None = None,
+    include_history: bool = False,
+) -> Path:
     destination = destination.resolve()
     encrypted = destination.suffix.lower() == ".age"
     if (recipient or include_history) and not encrypted:
@@ -50,10 +64,13 @@ def export(store, destination, *, recipient=None, include_history=False):
         with store.db() as source, closing(sqlite3.connect(db_path)) as backup, backup:
             source.backup(backup)
             backup.execute("UPDATE projects SET path='', checks='[]', image=NULL")
-            backup.execute("UPDATE tasks SET status='blocked', token=NULL, result=? WHERE status='running'",
-                           (json.dumps({"error": "Interrupted by handoff; requeue to rerun"}),))
-            patches = []
-            for raw, in backup.execute("SELECT result FROM tasks WHERE result IS NOT NULL"):
+            backup.execute(
+                "UPDATE tasks SET status='blocked', token=NULL, result=? WHERE status='running'",
+                (json.dumps({"error": "Interrupted by handoff; requeue to rerun"}),),
+            )
+            patches: list[Path] = []
+            manifests: list[Path] = []
+            for (raw,) in backup.execute("SELECT result FROM tasks WHERE result IS NOT NULL"):
                 value = json.loads(raw)
                 if "patch" in value:
                     name = value["patch"]
@@ -63,7 +80,20 @@ def export(store, destination, *, recipient=None, include_history=False):
                     if file_digest(patch) != value["sha256"]:
                         raise ValueError(f"Patch checksum changed: {name}")
                     patches.append(patch)
-        files = {"state.sqlite3": db_path, **{f"patches/{p.name}": p for p in patches}}
+                if "manifest" in value:
+                    mname = value["manifest"]
+                    if not re.fullmatch(r"[0-9a-f]{12}-[0-9a-f]{32}\.manifest\.json", mname):
+                        raise ValueError("Invalid manifest reference")
+                    mpath = store.home / "manifests" / mname
+                    if mpath.is_file():
+                        if value.get("manifest_sha256") and file_digest(mpath) != value["manifest_sha256"]:
+                            raise ValueError(f"Manifest checksum changed: {mname}")
+                        manifests.append(mpath)
+        files: dict[str, Path] = {
+            "state.sqlite3": db_path,
+            **{f"patches/{p.name}": p for p in patches},
+            **{f"manifests/{m.name}": m for m in manifests},
+        }
         if include_history:
             directory = Path(temp) / "chat-v1"
             directory.mkdir()
@@ -84,11 +114,15 @@ def export(store, destination, *, recipient=None, include_history=False):
         with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as bundle:
             for name, path in files.items():
                 bundle.write(path, name)
-            bundle.writestr("manifest.json", json.dumps(
-                {"version": 2 if include_history else 1,
-                 "files": {key: file_digest(path) for key, path in files.items()}}))
-        # Keep disposable and finished archives private on POSIX filesystems.
-        # O_EXCL preserves the existing no-overwrite behavior.
+            bundle.writestr(
+                "manifest.json",
+                json.dumps(
+                    {
+                        "version": 2 if include_history else 1,
+                        "files": {key: file_digest(path) for key, path in files.items()},
+                    }
+                ),
+            )
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
         output = os.fdopen(os.open(staging, flags, 0o600), "wb")
         try:
@@ -97,8 +131,8 @@ def export(store, destination, *, recipient=None, include_history=False):
                     options = ["--encrypt", "--recipient=" + recipient] if recipient else ["--passphrase"]
                     age_command(*options, str(archive), output=output)
                 else:
-                    with archive.open("rb") as source:
-                        shutil.copyfileobj(source, output)
+                    with archive.open("rb") as src_stream:
+                        shutil.copyfileobj(src_stream, output)
                 output.flush()
                 os.fsync(output.fileno())
             if destination.exists():
@@ -109,7 +143,7 @@ def export(store, destination, *, recipient=None, include_history=False):
     return destination
 
 
-def restore(source, destination, *, identity=None):
+def restore(source: Path, destination: Path, *, identity: Path | None = None) -> Path:
     if destination.exists():
         raise ValueError("Restore requires a fresh state directory")
     source = source.resolve(strict=True)
@@ -121,7 +155,6 @@ def restore(source, destination, *, identity=None):
     destination.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=destination.parent) as temp, TemporaryDirectory() as scratch:
         stage = Path(temp) / "state"
-        # This directory is renamed out of the private temp parent on success.
         stage.mkdir(mode=0o700)
         (stage / "patches").mkdir(mode=0o700)
         if encrypted:
@@ -138,13 +171,21 @@ def restore(source, destination, *, identity=None):
             files = manifest["files"]
             actual = [entry.filename for entry in entries]
             version = manifest["version"]
-            if (not isinstance(files, dict) or version not in ({1, 2} if encrypted else {1})
-                    or len(set(actual)) != len(actual)
-                    or set(actual) != set(files) | {"manifest.json"} or "state.sqlite3" not in files):
+            if (
+                not isinstance(files, dict)
+                or version not in ({1, 2} if encrypted else {1})
+                or len(set(actual)) != len(actual)
+                or set(actual) != set(files) | {"manifest.json"}
+                or "state.sqlite3" not in files
+            ):
                 raise ValueError("Invalid checkpoint manifest")
             for name, expected in files.items():
-                supported = (name == "state.sqlite3" or re.fullmatch(r"patches/[0-9a-f]{12}-[0-9a-f]{32}\.patch", name)
-                             or (version == 2 and re.fullmatch(MEMORY_FILE, name)))
+                supported = (
+                    name == "state.sqlite3"
+                    or bool(re.fullmatch(r"patches/[0-9a-f]{12}-[0-9a-f]{32}\.patch", name))
+                    or bool(re.fullmatch(r"manifests/[0-9a-f]{12}-[0-9a-f]{32}\.manifest\.json", name))
+                    or (version == 2 and bool(re.fullmatch(MEMORY_FILE, name)))
+                )
                 if not supported:
                     raise ValueError("Unsupported checkpoint path")
                 content = bundle.read(name)
@@ -162,7 +203,7 @@ def restore(source, destination, *, identity=None):
     return destination
 
 
-def copy_model(source, destination, tag):
+def copy_model(source: Path, destination: Path, tag: str) -> dict[str, Any]:
     # Explicit local model export. Preserve Ollama's manifest/blob store format.
     parts = tag.split("/")
     if len(parts) not in {1, 2}:
@@ -205,16 +246,19 @@ def copy_model(source, destination, tag):
         copied += target.stat().st_size
     output = destination / rel
     output.parent.mkdir(parents=True, exist_ok=True)
-    partial = output.with_name(output.name + ".partial")
-    with partial.open("xb") as stream:
-        stream.write(manifest_data)
-        stream.flush()
-        os.fsync(stream.fileno())
-    partial.replace(output)
+    partial = output.with_name(f"{output.name}.{uuid4().hex}.partial")
+    try:
+        with partial.open("xb") as stream:
+            stream.write(manifest_data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        partial.replace(output)
+    finally:
+        partial.unlink(missing_ok=True)
     return {"model": tag, "copied_bytes": copied, "manifest": str(output)}
 
 
-def install_windows(destination):
+def install_windows(destination: Path) -> dict[str, Any]:
     """Install a stationary Windows launcher and module without starting a worker."""
     destination = destination.expanduser().absolute()
     if destination.exists() or destination.is_symlink():
@@ -224,8 +268,11 @@ def install_windows(destination):
     with TemporaryDirectory(prefix=".local-engineer-", dir=destination.parent) as temp:
         stage = Path(temp) / "toolkit"
         stage.mkdir()
-        shutil.copytree(origin / "engineer", stage / "engineer",
-                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        shutil.copytree(
+            origin / "engineer",
+            stage / "engineer",
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+        )
         shutil.copy2(origin / "start-windows.cmd", stage / "engineer.cmd")
         shutil.copy2(origin / "install-windows-worker.ps1", stage / "install-windows-worker.ps1")
         shutil.copy2(origin / "README.md", stage / "README.md")
@@ -235,7 +282,12 @@ def install_windows(destination):
     return {"launcher": str(destination / "engineer.cmd"), "startup_worker_installed": False}
 
 
-def install_usb(volume, model_source, tag=None, min_free=12_000_000_000):
+def install_usb(
+    volume: Path,
+    model_source: Path,
+    tag: str | None = None,
+    min_free: int = 12_000_000_000,
+) -> dict[str, Any]:
     volume = volume.resolve(strict=True)
     if not volume.is_dir():
         raise ValueError("Select a mounted drive directory")
@@ -252,8 +304,8 @@ def install_usb(volume, model_source, tag=None, min_free=12_000_000_000):
         name, _, version = components[-1].partition(":")
         version = version or "latest"
         if len(components) > 2 or any(
-                not re.fullmatch(r"[a-zA-Z0-9_][\w.-]*", part)
-                for part in (namespace, name, version)):
+            not re.fullmatch(r"[a-zA-Z0-9_][\w.-]*", part) for part in (namespace, name, version)
+        ):
             raise ValueError("Unsupported local model tag")
         spec = model_source / "manifests" / "registry.ollama.ai" / namespace / name / version
         manifest = json.loads(spec.read_bytes())
@@ -264,15 +316,23 @@ def install_usb(volume, model_source, tag=None, min_free=12_000_000_000):
     stage = volume / f".LocalEngineering-{uuid4().hex}.partial"
     stage.mkdir()
     try:
-        shutil.copytree(origin / "engineer", stage / "engineer",
-                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        shutil.copytree(
+            origin / "engineer",
+            stage / "engineer",
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+        )
         for name in TOOLKIT_FILES:
             shutil.copy2(origin / name, stage / name)
         shutil.copytree(origin / "mac", stage / "mac")
-        tool_files = {path.relative_to(stage).as_posix(): file_digest(path)
-                      for path in sorted(stage.rglob("*")) if path.is_file()}
-        (stage / "bundle.json").write_text(json.dumps({"version": 1, "files": tool_files}, indent=2),
-                                           encoding="utf-8")
+        tool_files = {
+            path.relative_to(stage).as_posix(): file_digest(path)
+            for path in sorted(stage.rglob("*"))
+            if path.is_file()
+        }
+        (stage / "bundle.json").write_text(
+            json.dumps({"version": 1, "files": tool_files}, indent=2),
+            encoding="utf-8",
+        )
         if tag:
             copy_model(model_source, stage / "models", tag)
         if target.exists():
@@ -284,7 +344,7 @@ def install_usb(volume, model_source, tag=None, min_free=12_000_000_000):
     return {"destination": str(target), "model": tag, "free_bytes": shutil.disk_usage(volume).free}
 
 
-def verify_usb(directory):
+def verify_usb(directory: Path) -> dict[str, Any]:
     directory = directory.resolve(strict=True)
     manifest = json.loads((directory / "bundle.json").read_text(encoding="utf-8"))
     files = manifest["files"]
@@ -293,7 +353,11 @@ def verify_usb(directory):
     for name, checksum in files.items():
         relative = Path(name)
         path = (directory / relative).resolve()
-        if (relative.is_absolute() or not path.is_relative_to(directory) or not path.is_file()
-                or file_digest(path) != checksum):
+        if (
+            relative.is_absolute()
+            or not path.is_relative_to(directory)
+            or not path.is_file()
+            or file_digest(path) != checksum
+        ):
             raise ValueError(f"Missing or changed toolkit file: {name}")
     return {"directory": str(directory), "verified_files": len(files)}

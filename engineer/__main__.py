@@ -1,18 +1,35 @@
+from __future__ import annotations
+
 import argparse
 import json
 import os
-from pathlib import Path
 import platform
 import shutil
 import sys
 import time
 import zipfile
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
 
-from . import activity, assistant, evaluate, macos, memory, models, portable, repo, worker, workflows
+from . import (
+    activity,
+    assistant,
+    checks,
+    evaluate,
+    macos,
+    manifest,
+    memory,
+    models,
+    portable,
+    repo,
+    worker,
+    workflows,
+)
 from .store import Store, WorkerBusy, home
 
 
-def parser():
+def parser() -> argparse.ArgumentParser:
     cli = argparse.ArgumentParser(description="Local engineering tasks and portable checkpoints")
     sub = cli.add_subparsers(dest="command", required=True)
     sub.add_parser("doctor")
@@ -32,25 +49,51 @@ def parser():
     window.add_argument("--model")
     smoke = sub.add_parser("model-smoke", help="Test local inference and JSON output")
     smoke.add_argument("models", nargs="+")
-    bench = sub.add_parser("model-eval", help="Compare model patches on disposable Python and Node fixtures")
-    bench.add_argument("models", nargs="+")
-    bench.add_argument("--fixture", choices=[fixture["name"] for fixture in evaluate.FIXTURES])
+    bench = sub.add_parser(
+        "eval",
+        aliases=["model-eval"],
+        help="Evaluate local models across the curated coding suite and emit a Markdown/JSON leaderboard",
+    )
+    bench.add_argument("models", nargs="*", help="Installed Ollama model tags (or omit with --mock)")
+    bench.add_argument("--mock", action="store_true", help="Run deterministic offline mock profiles through the real Git/check pipeline")
+    bench.add_argument("--fixture", action="append", choices=[fixture["name"] for fixture in evaluate.SUITE], help="Filter to specific task(s)")
+    bench.add_argument("--backend", default="local", help="Check backend: local (default), macos, or a Docker image")
+    bench.add_argument("--format", choices=["markdown", "json"], default="markdown", dest="output_format")
+    bench.add_argument("--out-json", type=Path, help="Write full structured JSON benchmark report to this path")
+    bench.add_argument("--out-md", type=Path, help="Write Markdown leaderboard table to this path")
+    bench.add_argument("--max-repairs", type=int, default=worker.DEFAULT_MAX_REPAIRS)
+    bench.add_argument("--temperature", type=float, default=models.DEFAULT_TEMPERATURE)
+    bench.add_argument("--seed", type=int, default=models.DEFAULT_SEED)
+    bench.add_argument("--check-timeout", type=float, default=30.0)
     brief = sub.add_parser("brief", help="Discover stack and check commands without inference")
     brief.add_argument("directory", type=Path)
     baseline = sub.add_parser("baseline", help="Run an existing check on a trusted committed repository")
     baseline.add_argument("directory", type=Path)
     baseline.add_argument("check")
-    baseline.add_argument("--reuse-deps", action="store_true",
-                          help="Copy installed node_modules into the temporary project")
+    baseline.add_argument(
+        "--reuse-deps",
+        action="store_true",
+        help="Copy installed node_modules into the temporary project",
+    )
     register = sub.add_parser("register")
     register.add_argument("name")
     register.add_argument("directory", type=Path)
     attach = sub.add_parser("attach", help="Add a Git project without replacing an existing configuration")
     attach.add_argument("directory", type=Path)
-    register.add_argument("--check", action="append", default=[], help='JSON argv, e.g. \'["python","-m","unittest","discover"]\'')
+    register.add_argument(
+        "--check",
+        action="append",
+        default=[],
+        help='JSON argv, e.g. \'["python","-m","unittest","discover"]\'',
+    )
     engine = register.add_mutually_exclusive_group()
     engine.add_argument("--image", help="Already installed Docker image")
     engine.add_argument("--native-checks", action="store_true", help="Use the restricted macOS check runner")
+    engine.add_argument(
+        "--local-checks",
+        action="store_true",
+        help="Use the cross-platform isolated local subprocess check runner",
+    )
     queue = sub.add_parser("queue")
     queue.add_argument("project")
     queue.add_argument("objective")
@@ -58,10 +101,15 @@ def parser():
     queue.add_argument("--model")
     queue.add_argument("--priority", type=int, default=0)
     queue.add_argument("--depends")
-    queue.add_argument("--workflow", choices=workflows.OBJECTIVES)
+    queue.add_argument("--workflow", choices=list(workflows.OBJECTIVES))
     queue.add_argument("--focus", action="append", default=[], metavar="PATH")
     queue.add_argument("--recipe", help="Include a saved recipe in this task")
     queue.add_argument("--run", action="store_true", help="Run this task after adding it to the queue")
+    queue.add_argument("--max-repairs", type=int, default=None, help="Maximum check-repair iterations (0-5)")
+    queue.add_argument("--temperature", type=float, default=models.DEFAULT_TEMPERATURE)
+    queue.add_argument("--seed", type=int, default=models.DEFAULT_SEED)
+    queue.add_argument("--allow-tests", action="store_true", help="Allow edits to test files when running")
+    queue.add_argument("--check-timeout", type=float, default=None, help="Per-check timeout in seconds")
     observe = sub.add_parser("observe", help="Queue a read-only review when a registered Git HEAD changes")
     observe.add_argument("project")
     observe.add_argument("objective")
@@ -71,11 +119,32 @@ def parser():
     run.add_argument("id", nargs="?")
     run.add_argument("--drain", action="store_true")
     run.add_argument("--watch", action="store_true", help="Wait for newly queued tasks")
+    run.add_argument("--max-repairs", type=int, default=None, help="Maximum check-repair iterations (0-5)")
+    run.add_argument("--temperature", type=float, default=models.DEFAULT_TEMPERATURE)
+    run.add_argument("--seed", type=int, default=models.DEFAULT_SEED)
+    run.add_argument("--allow-tests", action="store_true", help="Allow edits to test files")
+    run.add_argument("--check-timeout", type=float, default=None, help="Per-check timeout in seconds")
     for name in ("status", "review"):
         command = sub.add_parser(name)
         command.add_argument("id", nargs="?" if name == "status" else None)
         if name == "review":
             command.add_argument("--markdown", action="store_true")
+    show_manifest = sub.add_parser("manifest", help="Print the verified deterministic run manifest for a task")
+    show_manifest.add_argument("id")
+    show_manifest.add_argument("--path", action="store_true", help="Print only the manifest file path")
+    replay_cmd = sub.add_parser(
+        "replay",
+        help="Deterministically replay checks or inference from a recorded task ID or manifest file",
+    )
+    replay_cmd.add_argument("target", help="Task ID or path to a .manifest.json file")
+    replay_cmd.add_argument(
+        "--mode",
+        choices=["checks", "inference"],
+        default="checks",
+        help="Replay recorded patch checks (default) or re-run inference with pinned parameters",
+    )
+    replay_cmd.add_argument("--repo", type=Path, help="Override repository path for standalone manifest files")
+    replay_cmd.add_argument("--check-timeout", type=float, default=None, help="Per-check timeout in seconds")
     for name, description in (
         ("pause", "Keep a queued job from starting"),
         ("resume", "Put a paused job back into the queue"),
@@ -99,8 +168,11 @@ def parser():
     checkpoint = sub.add_parser("checkpoint")
     checkpoint.add_argument("archive", type=Path)
     checkpoint.add_argument("--recipient", help="Encrypt an .age checkpoint to an age public key")
-    checkpoint.add_argument("--include-history", action="store_true",
-                            help="Include recent conversation memory in an encrypted checkpoint")
+    checkpoint.add_argument(
+        "--include-history",
+        action="store_true",
+        help="Include recent conversation memory in an encrypted checkpoint",
+    )
     restore = sub.add_parser("restore")
     restore.add_argument("archive", type=Path)
     restore.add_argument("new_state_directory", type=Path)
@@ -108,7 +180,11 @@ def parser():
     model = sub.add_parser("copy-model")
     model.add_argument("tag")
     model.add_argument("destination", type=Path)
-    model.add_argument("--source", type=Path, default=Path(os.environ.get("OLLAMA_MODELS", Path.home() / ".ollama" / "models")))
+    model.add_argument(
+        "--source",
+        type=Path,
+        default=Path(os.environ.get("OLLAMA_MODELS", Path.home() / ".ollama" / "models")),
+    )
     install = sub.add_parser("install-usb")
     install.add_argument("volume", type=Path)
     install.add_argument("--model")
@@ -120,14 +196,22 @@ def parser():
     return cli
 
 
-def emit(item):
+def emit(item: Any) -> None:
     print(json.dumps(item, indent=2, ensure_ascii=True), flush=True)
 
 
-def doctor():
-    detail = {"platform": platform.platform(), "python": platform.python_version(),
-              "state": str(home()), "git": shutil.which("git"), "ollama": shutil.which("ollama"),
-              "docker": shutil.which("docker"), "age": shutil.which("age")}
+def doctor() -> None:
+    detail: dict[str, Any] = {
+        "platform": platform.platform(),
+        "python": platform.python_version(),
+        "state": str(home()),
+        "git": shutil.which("git"),
+        "git_version": repo.git_version(),
+        "ollama": shutil.which("ollama"),
+        "ollama_version": models.server_version(),
+        "docker": shutil.which("docker"),
+        "age": shutil.which("age"),
+    }
     try:
         detail["local_models"] = list(models.installed())
     except ValueError as exc:
@@ -136,14 +220,15 @@ def doctor():
     registry = cached / "manifests" / "registry.ollama.ai"
     detail["cached_model_tags"] = sorted(
         f"{'' if rel.parts[0] == 'library' else rel.parts[0] + '/'}{rel.parts[1]}:{rel.parts[2]}"
-        for path in registry.glob("*/*/*") if path.is_file()
+        for path in registry.glob("*/*/*")
+        if path.is_file()
         for rel in [path.relative_to(registry)]
     )
     emit(detail)
 
 
-def main():
-    args = parser().parse_args()
+def main(argv: Sequence[str] | None = None) -> int:
+    args = parser().parse_args(argv)
     command = args.command
     if command == "activity":
         print(activity.current())
@@ -164,17 +249,35 @@ def main():
     if command == "assistant":
         assistant.window(read_aloud=args.speak, model=args.model)
         return 0
-    if command == "model-eval":
-        if sys.platform != "darwin":
-            raise ValueError("This evaluation uses the macOS check runner")
-        results = []
-        for tag in args.models:
-            for fixture in evaluate.FIXTURES:
-                if args.fixture is None or args.fixture == fixture["name"]:
-                    result = evaluate.trial(fixture, tag)
-                    results.append(result)
-                    emit(result)
-        return int(not all(row["passed"] for row in results))
+    if command in {"eval", "model-eval"}:
+        selected = (
+            [f for f in evaluate.SUITE if f["name"] in set(args.fixture)]
+            if args.fixture
+            else evaluate.SUITE
+        )
+        eval_backend = evaluate.resolve_backend(args.backend)
+        report = evaluate.run_benchmark(
+            args.models,
+            fixtures=selected,
+            backend=eval_backend,
+            max_repairs=args.max_repairs,
+            temperature=args.temperature,
+            seed=args.seed,
+            mock=args.mock,
+            timeout=args.check_timeout,
+        )
+        markdown_table = evaluate.render_markdown(report)
+        if args.out_json:
+            args.out_json.parent.mkdir(parents=True, exist_ok=True)
+            args.out_json.write_text(json.dumps(report, indent=2, ensure_ascii=True) + "\n", encoding="utf-8")
+        if args.out_md:
+            args.out_md.parent.mkdir(parents=True, exist_ok=True)
+            args.out_md.write_text(markdown_table, encoding="utf-8")
+        if args.output_format == "json":
+            emit(report)
+        else:
+            print(markdown_table, end="", flush=True)
+        return 0 if any(row["passed"] > 0 for row in report["leaderboard"]) else 1
     if command == "model-smoke":
         results = models.smoke(args.models)
         emit(results)
@@ -183,7 +286,13 @@ def main():
         doctor()
         return 0
     if command == "restore":
-        emit({"state": str(portable.restore(args.archive, args.new_state_directory.resolve(), identity=args.identity))})
+        emit(
+            {
+                "state": str(
+                    portable.restore(args.archive, args.new_state_directory.resolve(), identity=args.identity)
+                )
+            }
+        )
         return 0
     if command == "copy-model":
         emit(portable.copy_model(args.source, args.destination, args.tag))
@@ -197,7 +306,7 @@ def main():
         local = os.environ.get("LOCALAPPDATA")
         if not args.destination and not local:
             raise ValueError("LOCALAPPDATA is not set; pass a fresh --destination")
-        destination = args.destination or Path(local) / "Programs" / "Local Engineer Toolkit"
+        destination = args.destination or Path(local or "") / "Programs" / "Local Engineer Toolkit"
         emit(portable.install_windows(destination))
         return 0
     if command == "verify-usb":
@@ -220,13 +329,28 @@ def main():
         if command == "attach":
             emit({"project": store.attach(root), "repository": str(root)})
             return 0
-        contracts = [json.loads(value) for value in args.check]
-        if any(not isinstance(row, list) or not row or len(row) > 50 or any(
-                not isinstance(arg, str) or "\0" in arg or not arg for arg in row) for row in contracts):
+        try:
+            contracts = [json.loads(value) for value in args.check]
+        except ValueError as exc:
+            raise ValueError("Every --check must be a valid JSON array of argument strings") from exc
+        if any(
+            not isinstance(row, list)
+            or not row
+            or len(row) > 50
+            or any(not isinstance(arg, str) or "\0" in arg or not arg for arg in row)
+            for row in contracts
+        ):
             raise ValueError("Every check must be a JSON array of nonempty argument strings")
         if args.image and (args.image.startswith("-") or any(c.isspace() for c in args.image)):
             raise ValueError("Invalid Docker image name")
-        store.register(args.name, root, contracts, macos.BACKEND if args.native_checks else args.image)
+        backend = (
+            macos.BACKEND
+            if args.native_checks
+            else checks.LOCAL_BACKEND
+            if args.local_checks
+            else args.image
+        )
+        store.register(args.name, root, contracts, backend)
         emit({"project": args.name, "repository": str(root), "checks": contracts})
     elif command == "queue":
         project = store.project(args.project)
@@ -238,6 +362,7 @@ def main():
         names = repo.snapshot(project["path"], base) if args.focus else {}
         if len(args.focus) > 6 or any(path not in names for path in args.focus):
             raise ValueError("Choose up to six supported files tracked at HEAD for --focus")
+        wt_status = repo.working_tree_status(project["path"], args.focus)
         objective = args.objective
         if args.workflow:
             objective += "\n" + workflows.OBJECTIVES[args.workflow]
@@ -247,15 +372,34 @@ def main():
                 raise ValueError("Unknown recipe")
             objective += "\nReference recipe (verify it applies here): " + recipes[0]["instructions"]
         mode = "inspect" if args.workflow == "review" and args.mode != "manage" else args.mode
-        task_id = store.enqueue(args.project, base, objective, mode, args.model,
-                                args.priority, args.depends, args.focus)
-        emit({"id": task_id, "status": store.tasks(task_id)[0]["status"]})
+        task_id = store.enqueue(
+            args.project,
+            base,
+            objective,
+            mode,
+            args.model,
+            args.priority,
+            args.depends,
+            args.focus,
+        )
+        receipt: dict[str, Any] = {"id": task_id, "status": store.tasks(task_id)[0]["status"]}
+        if wt_status["warnings"]:
+            receipt["warnings"] = wt_status["warnings"]
+        emit(receipt)
         if args.run:
-            result = worker.run(store, task_id)
-            if result is None:
+            run_result = worker.run(
+                store,
+                task_id,
+                max_repairs=args.max_repairs,
+                temperature=args.temperature,
+                seed=args.seed,
+                allow_tests=args.allow_tests,
+                check_timeout=args.check_timeout,
+            )
+            if run_result is None:
                 raise ValueError(store.task_unavailable(task_id))
-            emit(result)
-            return int(result["status"] in {"blocked", "failed"})
+            emit(run_result)
+            return int(run_result["status"] in {"blocked", "failed"})
     elif command == "observe":
         project = store.project(args.project)
         if not project["path"] or not args.objective.strip() or len(args.objective) > 3000 or args.interval < 5:
@@ -273,22 +417,99 @@ def main():
         exit_code = 0
         while True:
             try:
-                result = worker.run(store, args.id)
+                run_result = worker.run(
+                    store,
+                    args.id,
+                    max_repairs=args.max_repairs,
+                    temperature=args.temperature,
+                    seed=args.seed,
+                    allow_tests=args.allow_tests,
+                    check_timeout=args.check_timeout,
+                )
             except WorkerBusy:
                 if not args.watch:
                     raise
                 time.sleep(3)
                 continue
-            if result:
-                emit(result)
-                if result["status"] in {"blocked", "failed"}:
+            if run_result:
+                emit(run_result)
+                if run_result["status"] in {"blocked", "failed"}:
                     exit_code = 1
-            if not result and args.id:
+            if not run_result and args.id:
                 raise ValueError(store.task_unavailable(args.id))
-            if not (args.drain or args.watch) or (not result and not args.watch):
-                return exit_code if result or args.drain else 1
-            if not result:
+            if not (args.drain or args.watch) or (not run_result and not args.watch):
+                return exit_code if run_result or args.drain else 1
+            if not run_result:
                 time.sleep(3)
+    elif command == "manifest":
+        rows = store.tasks(args.id)
+        if not rows or not rows[0]["result"]:
+            raise ValueError("Task has no completed run manifest")
+        task_result = json.loads(rows[0]["result"])
+        mname = task_result.get("manifest")
+        if not mname:
+            raise ValueError("Task does not have a recorded run manifest")
+        mpath = store.home / "manifests" / mname
+        data = manifest.load_manifest(mpath, expected_sha256=task_result.get("manifest_sha256"))
+        if args.path:
+            print(mpath)
+        else:
+            emit(data)
+    elif command == "replay":
+        candidate_path = Path(args.target)
+        replay_contracts: list[list[str]] = []
+        replay_backend: str | None = None
+        repo_path: Path | None = args.repo
+        if candidate_path.is_file():
+            loaded_manifest = manifest.load_manifest(candidate_path)
+            project_name = loaded_manifest.get("project")
+            if isinstance(project_name, str):
+                try:
+                    proj = store.project(project_name)
+                    replay_contracts = json.loads(proj["checks"])
+                    replay_backend = proj["image"]
+                    if repo_path is None and proj["path"]:
+                        repo_path = Path(proj["path"])
+                except ValueError:
+                    pass
+        else:
+            rows = store.tasks(args.target)
+            if not rows or not rows[0]["result"]:
+                raise ValueError(f"Unknown task or manifest file: {args.target}")
+            task_result = json.loads(rows[0]["result"])
+            mname = task_result.get("manifest")
+            if not mname:
+                raise ValueError(f"Task {args.target} has no recorded run manifest")
+            loaded_manifest = manifest.load_manifest(
+                store.home / "manifests" / mname,
+                expected_sha256=task_result.get("manifest_sha256"),
+            )
+            proj = store.project(rows[0]["project"])
+            replay_contracts = json.loads(proj["checks"])
+            replay_backend = proj["image"]
+            if repo_path is None and proj["path"]:
+                repo_path = Path(proj["path"])
+        if repo_path is None:
+            raise ValueError("Specify --repo PATH or register the project before replaying")
+        if args.mode == "checks":
+            replay_result = manifest.replay_checks(
+                loaded_manifest,
+                repo_path,
+                contracts=replay_contracts,
+                backend=replay_backend,
+                timeout=args.check_timeout,
+            )
+            emit(replay_result)
+            return 0 if replay_result["deterministic_match"] else 1
+        replay_result = manifest.replay_inference(
+            loaded_manifest,
+            repo_path,
+            contracts=replay_contracts,
+            backend=replay_backend,
+            timeout=args.check_timeout,
+        )
+        emit(replay_result)
+        return 0 if replay_result["patch_exact_match"] else 1
     elif command in {"status", "review"}:
         rows = store.tasks(args.id)
         for row in rows:
@@ -296,10 +517,10 @@ def main():
         if command == "review":
             if not rows:
                 raise ValueError("Unknown task")
-            result = rows[0]["result"]
-            if result and result.get("patch"):
-                path = store.home / "patches" / result["patch"]
-                if portable.file_digest(path) != result["sha256"]:
+            task_result = rows[0]["result"]
+            if task_result and task_result.get("patch"):
+                path = store.home / "patches" / task_result["patch"]
+                if portable.file_digest(path) != task_result["sha256"]:
                     raise ValueError("Patch checksum changed")
                 rows[0]["patch_path"] = str(path)
         if command == "review" and args.markdown:
@@ -319,25 +540,42 @@ def main():
         rows = store.tasks(args.id)
         if not rows or rows[0]["status"] != "verified" or not rows[0]["result"]:
             raise ValueError("Provide a verified patch task")
-        if not args.name.strip() or len(args.name) > 80 or not args.instructions.strip() or len(args.instructions) > 1200:
+        if (
+            not args.name.strip()
+            or len(args.name) > 80
+            or not args.instructions.strip()
+            or len(args.instructions) > 1200
+        ):
             raise ValueError("Provide a short recipe name and concrete instructions")
         row = rows[0]
-        result = json.loads(row["result"])
-        if (not result.get("patch") or
-                portable.file_digest(store.home / "patches" / result["patch"]) != result.get("sha256")):
+        task_result = json.loads(row["result"])
+        if (
+            not task_result.get("patch")
+            or portable.file_digest(store.home / "patches" / task_result["patch"]) != task_result.get("sha256")
+        ):
             raise ValueError("The verified patch is missing or its checksum changed")
-        provenance = {"project": row["project"], "base": row["base"], "sha256": result["sha256"]}
+        provenance = {"project": row["project"], "base": row["base"], "sha256": task_result["sha256"]}
         store.save_recipe(args.name, args.id, args.instructions, provenance)
         emit(store.recipes(args.name)[0])
     elif command == "recipes":
         emit(store.recipes(args.name))
     elif command == "checkpoint":
-        emit({"checkpoint": str(portable.export(store, args.archive, recipient=args.recipient,
-                                                include_history=args.include_history))})
+        emit(
+            {
+                "checkpoint": str(
+                    portable.export(
+                        store,
+                        args.archive,
+                        recipient=args.recipient,
+                        include_history=args.include_history,
+                    )
+                )
+            }
+        )
     return 0
 
 
-if __name__ == "__main__":
+def cli_main() -> None:
     try:
         sys.exit(main())
     except worker.WorkerTerminated:
@@ -347,3 +585,7 @@ if __name__ == "__main__":
     except (ValueError, OSError, KeyError, zipfile.BadZipFile) as exc:
         print(f"engineer: {exc}", file=sys.stderr)
         sys.exit(2)
+
+
+if __name__ == "__main__":
+    cli_main()

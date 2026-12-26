@@ -1,217 +1,150 @@
 # Local Engineer
 
-Local Engineer is an experimental local-first maintenance CLI. It queues tasks against Git commits and asks a local Ollama model to suggest edits. When the model produces a valid edit, the worker exports a Git patch for review. It does not apply the patch to your working tree. Python 3.11+ and Git are required. The CLI has no Python package dependencies.
+**Local-first AI software engineering CLI** for running local Ollama coding models against isolated Git snapshots, generating `git apply --check`-validated reviewable patches, self-healing failing checks, recording deterministic SHA256 run manifests, and benchmarking local models with an MLE-grade evaluation harness.
 
-The CLI test suite exercises the queue, the local HTTP request, diff generation and application, review, and checkpoint restore with an Ollama test fixture. That fixture does not test model quality or performance. Before relying on a model, use `model-smoke` and try a small task in a disposable repository, then inspect the resulting diff. Docker, the restricted macOS verifier, and the native Mac/Windows interfaces need separate checks on a supported host.
+- **Zero runtime dependencies**: Pure Python 3.11+ standard library (`dependencies = []`). No frameworks, no cloud fallback, loopback-only (`127.0.0.1`) Ollama HTTP client.
+- **Zero-touch repository isolation**: Never modifies your working tree, index, branches, or `.git/worktrees`. Patches are synthesized in ephemeral Git repositories borrowing immutable objects via `.git/objects/info/alternates`.
+- **Hybrid self-healing patch engine**: Supports full-file edits, multi-hunk search-and-replace, and line-number-tolerant unified diffs, automatically feeding `git apply --check` and test stderr back to the model across a bounded repair loop.
+- **Deterministic provenance & replay**: Every run emits an atomic, SHA256-verified JSON manifest capturing prompt/context hashes, Ollama model tag + digest, pinned `temperature` & `seed`, base commit SHA, diff, check exits, and token throughput (`tok/s`).
+- **MLE evaluation harness**: Cross-platform `eval` runner measuring `pass@1`, 1st-try pass rate, self-healing repair gain, patch apply rate, schema compliance, and `tok/s` with Markdown and JSON leaderboards.
 
-Optional extras include a Windows worker that runs at sign-in, a Mac Mini with chat and a task panel, and encrypted checkpoints for carrying work and optional recent chat between machines.
+---
 
-Install the Mini with `./install-mini.command` on macOS 14 or later with the Swift
-toolchain available. Open **Engineer Mini** from your user Applications folder. The task panel can pause, resume, or cancel queued work and shows whether a finished run produced a review patch, passed its checks, or was blocked.
+## Architecture
 
-## Start the toolkit
+```mermaid
+flowchart LR
+    CLI["CLI / Mini / Scripts<br/>(python -m engineer)"] --> Store["SQLite WAL Queue<br/>+ flock/msvcrt lock<br/>+ Claim Token Fencing"]
+    Store --> Worker["Worker Pipeline<br/>(edit | inspect | check | manage)"]
+    Worker --> Context["Git Snapshot Reader<br/>(ls-tree, git grep, optional embed)"]
+    Worker --> Ollama["Loopback Ollama Client<br/>(127.0.0.1, JSON Schema,<br/>temp=0.0, seed=42, telemetry)"]
+    Ollama --> PatchEngine["Hybrid Patch Engine<br/>(content | old/new | multi-hunk |<br/>tolerant unified diff)"]
+    PatchEngine --> GitStage["Ephemeral Git Alternates Repo<br/>(hash-object + update-index +<br/>git apply --cached --check)"]
+    GitStage --> Verifier["Isolated Check Runner<br/>(Docker --network=none |<br/>macOS sandbox-exec |<br/>local-isolated rlimits)"]
+    Verifier -- "Non-zero / timeout stderr" --> Ollama
+    Verifier --> Artifacts["Atomic Outputs<br/>patches/*.patch (0600)<br/>manifests/*.manifest.json (SHA256)"]
+    Artifacts --> Replay["Deterministic Replay<br/>(engineer replay --mode checks|inference)"]
+```
 
-From this folder, run `./start-macos.command doctor`. On Windows, run `start-windows.cmd doctor` from a terminal. The examples below use the equivalent cross-platform command `python3 -m engineer`. On Windows use `py -3 -m engineer` when Python Launcher is installed.
+---
 
-Start Ollama locally if it is not already running. For a terminal-owned Ollama server on macOS:
+## Quickstart
+
+### 1. Install (or run directly from checkout)
+
+Requires **Python 3.11+** and **Git**. Local model inference requires [Ollama](https://ollama.com).
+
+```sh
+# Optional editable install with dev tools (pytest, mypy, ruff)
+pip install -e ".[dev]"
+
+# Verify local environment (Python, Git, Ollama, Docker, age)
+python3 -m engineer doctor
+```
+
+Start Ollama in local-only mode and verify connectivity:
 
 ```sh
 OLLAMA_NO_CLOUD=1 ollama serve
+python3 -m engineer model-smoke qwen3.5:9b
 ```
 
-From your regular Mac Terminal, confirm that Ollama responds and try the installed models one at a time:
+### 2. Register a Repository, Queue a Task, and Review the Patch
 
 ```sh
-ollama list
-./start-macos.command model-smoke qwen3.5:9b gpt-oss:20b
-```
-
-The default selects the first installed model on the built-in preference list, starting with Qwen3.5 9B. Pass `--model TAG` to select a model shown by `ollama list`. The smoke check measures connectivity and a basic JSON response, not the quality of proposed patches. If you run a second local Ollama server, set `ENGINEER_OLLAMA_PORT` to its port; the host remains `127.0.0.1`.
-
-Model downloads are separate from running tasks. The worker does not pull models or fall back to a hosted provider. Start Ollama in local-only mode if you want the server itself to stay offline.
-
-```sh
-python3 -m engineer register my-app /path/to/repo
-python3 -m engineer note my-app architecture 'Put framework-independent logic in src/core.'
-python3 -m engineer queue my-app 'Fix the rounding of the displayed cart subtotal. Keep the existing pricing contract.'
-python3 -m engineer run --drain
-python3 -m engineer status
-python3 -m engineer review TASK_ID
-```
-
-Jobs carry a pinned Git commit. Review the result against that commit and inspect its diff before applying it. Use `git apply --check /path/to/task.patch` to check if a patch applies to your current tree. The system doesn't use uncommitted files as model context. The patch generator works in a temporary Git repository and exports a patch without writing to your repository.
-
-From a fresh Windows checkout, run `start-windows.cmd install-windows` to copy the toolkit into `%LOCALAPPDATA%\Programs\Local Engineer Toolkit`. This creates `engineer.cmd` and leaves the startup worker off. The installer will not overwrite an existing toolkit; you can always use the launcher directly from an updated checkout.
-
-The optional **Local Engineer Worker** scheduled task runs the local queue while you’re signed in and the computer is awake. From the stationary installation at the default location, run `install-windows-worker.ps1` only if you want it to start at sign-in. Add jobs without `--run` to leave them for the worker. Open Task Scheduler to check or stop the worker.
-
-Use `--mode inspect` for read-only repository analysis and `--mode check` for project verification without inference. Pass `--priority` and `--depends TASK_ID` to order work. Prerequisites must be verified or completed; a cancelled prerequisite will not unlock dependent jobs.
-
-- `python3 -m engineer pause TASK_ID` holds a queued job without losing it. `resume TASK_ID` makes it runnable again.
-- `python3 -m engineer cancel TASK_ID` cancels a queued or paused job. Neither pause nor cancel interrupts active work.
-- `run --watch` waits for runnable tasks. Ctrl+C or SIGTERM on macOS/Linux stops the worker and leaves an active task blocked, with a reason visible in `review`.
-- `recover TASK_ID` requeues a blocked, failed or review job. After a hard kill or forced shutdown leaves a job marked running, confirm that its worker has stopped, then use `recover TASK_ID --worker-stopped`. A worker holding the state lock cannot be overridden. Update all launchers sharing an `ENGINEER_HOME` together; do not share an active state directory over a network filesystem.
-
-## Verification
-
-For a trusted project, register a check and an already installed Docker image. This example assumes the image can run Python tests against a source tree with no additional dependency installation.
-
-```sh
-python3 -m engineer register my-app /path/to/repo --image python:3.12-slim \
-  --check '["python","-m","unittest","discover","-s","tests"]'
-```
-
-Use only check commands and images you control. The verifier mounts a disposable repository snapshot read-only and executes without a network or host credentials. Use `/tmp` for disposable output. For Node or Playwright, supply an image with the pinned project tools, dependencies and browser already installed, and configure a check suited to that image. Git submodules, symlinks, huge repositories and checks that require writing in the source tree can need a separate setup.
-
-The report includes the check output for the base commit and the proposed patch. A passing candidate check marks a patch `verified`. That status only means the configured check commands exited successfully. Confirm that your commands actually discover tests and cover the stated task. When checks are missing or unavailable, the patch is marked `review`. Test or syntax failures do not count as verified. Checks run only from the list registered by the user. Model output provides source edits and a summary, never a command to execute.
-
-## USB handoff
-
-Install the toolkit and an existing local model onto the USB in one command:
-
-```sh
-./start-macos.command install-usb '/Volumes/Flash Drive' --model qwen3.5:9b
-```
-
-Omit `--model` if you only want the toolkit. The installer creates a fresh `LocalEngineering` folder and reserves at least 12 GB for other files. The bundle includes the Mac and Windows launchers and the Mac Mini installer. Run `verify-usb PATH_TO_LocalEngineering` with a trusted host copy to check the bundled toolkit files against its manifest. On a Mac with Python 3.11 or newer and Swift installed, run the bundled `install-mini.command` to install the Mini and the permanent `engineer` launcher. On Windows, use the bundled `start-windows.cmd`. Every host needs Python, Git and Ollama for model work. Keep the active queue, work files and model cache on the internal SSD. Set `ENGINEER_HOME` to select a different local state directory.
-
-Export a checkpoint from the active host after draining its queue. On the receiving host, restore to a fresh **local** directory and re-register each repository with its local path and verification commands. The checkpoint carries task history, project notes, recipes and referenced patches. Patches retain their commit IDs, so their base commits must exist in the receiving clone. Add `--include-history` to carry recent chat in the encrypted checkpoint as well.
-
-```sh
-engineer checkpoint '/Volumes/Flash Drive/LocalEngineering/handoff-01.zip.age'
-engineer restore handoff-01.zip.age /path/to/new-local-state
-```
-
-Use an `.age` suffix to encrypt with a passphrase prompted by age. Install [age](https://github.com/FiloSottile/age#installation) on both hosts. To use an existing age key, pass `--recipient PUBLIC_KEY` when exporting and `--identity /path/to/key.txt` when restoring. Keep the passphrase or private key off the drive. Plain `.zip` checkpoints are still supported and contain readable data.
-
-To pack a model explicitly, use `python3 -m engineer copy-model mimo-v2.6:9b /path/to/usb/models`. This copies that model's verified blobs and manifest from your Ollama cache. Use the same command with `--source /path/to/usb/models` and the receiving host's model cache as the destination to stage them locally. Choose model artifacts compatible with both Ollama installations. Free space, file-size limits and backend support vary by host and drive.
-
-## Evaluation
-
-Queue identical tasks and base commits with two explicit `--model` tags. Compare check results, patch quality and human review time. Record time spent on corrections before deciding which model to use by default. You can compare a compatible modified model the same way. The application does not download or modify model weights during task runs.
-
-Run `python3 -B -m unittest discover -s tests -v` for the offline regression suite. It runs the real CLI with a loopback HTTP fixture and disposable Git repositories. The encrypted checkpoint test requires `age`; live Ollama inference and Docker verification are separate checks.
-
-For a real Ollama check, use an already installed model: `python3 tools/live_smoke.py --model qwen2.5-coder:0.5b`. Add `--fixture javascript` if Node.js is installed. Both fixtures create a disposable Git checkout, check that the model leaves it untouched, explicitly apply the proposed one-line patch, and run behavioral assertions. Both passed on Linux with Ollama 0.40.19 and that model. This is a smoke test, not a general patch quality benchmark.
-
-## MacBook workflows
-
-Run `./start-macos.command brief /path/to/repo` to discover the stack and the committed test, build, lint and type-check commands. It recognizes Next.js, React, npm/pnpm projects, Python and Racket. The detection does not execute anything or use an AI model.
-
-For a repository whose committed code and installed dependencies you trust, run its existing checks on a temporary checkout. JavaScript checks can optionally copy your already installed dependencies without running an installer:
-
-```sh
-./start-macos.command baseline /path/to/repo test --reuse-deps
-./start-macos.command baseline /path/to/python-repo python-test
-```
-
-The baseline runs the requested existing command as your local user with a reduced environment and a temporary home. To check a model-proposed patch, configure Docker or the restricted macOS verifier. A snapshot borrows local Git objects without inheriting remotes. Keep every referenced commit available locally.
-
-For typical changes, use a workflow and pin files to the top of model context:
-
-```sh
-./start-macos.command queue my-app 'Find why the drawer closes on selection' --workflow ui --focus src/Drawer.tsx --run
-./start-macos.command queue my-app 'Review the request lifecycle' --workflow review
-./start-macos.command review TASK_ID --markdown
-```
-
-Open the toolkit folder in VS Code and select **Tasks: Run Task** for the repository brief, queue, worker and Markdown review. Register each project once through the CLI.
-
-### Verify patches without Docker on this Mac
-
-For a trusted project with self-contained checks, register the restricted macOS runner:
-
-```sh
-./start-macos.command register my-python /path/to/project --native-checks \
+# Register a repository with isolated checks (local-isolated, --native-checks, or --image <docker>)
+python3 -m engineer register my-app /path/to/repo \
+  --local-checks \
   --check '["python3","-m","unittest","discover","-s","tests"]'
-./start-macos.command model-eval qwen3.5:9b gpt-oss:20b
+
+# Queue a scoped task pinned to HEAD (dirty working trees are never mutated)
+python3 -m engineer queue my-app "Fix cart subtotal rounding and validate discount bounds" \
+  --focus src/pricing.py \
+  --model qwen3.5:9b \
+  --run
+
+# Inspect the Markdown report and verified patch path
+python3 -m engineer review <TASK_ID> --markdown
+
+# Apply explicitly only after review
+git -C /path/to/repo apply --check /path/to/task.patch
+git -C /path/to/repo apply /path/to/task.patch
 ```
 
-The opt-in runner uses a macOS sandbox profile. It runs baseline and candidate checks against separate read-only source snapshots with a writable scratch directory and network access disabled. Installed dependencies, credentials and services are not imported into the check environment. For checks that need more tooling, use an appropriate Docker image. The runner is intended for registered projects you trust. The model evaluation uses two small independent Python and Node bug fixtures, and counts success only when the baseline fails, the patch stays within scope and the candidate passes.
+---
 
-For optional semantic retrieval, install `qwen3-embedding:0.6b` and set `ENGINEER_SEMANTIC=1` when starting a worker. The embedding model reranks a small list found through lexical search. Explicit focus files keep priority and lexical search is available if the embedding request fails. The result records the retrieval method and the selected source paths.
+## Deterministic Run Manifests & Replay
+
+Every completed task writes an atomic, SHA256-verified manifest under `$ENGINEER_HOME/manifests/<task>-<token>.manifest.json` recording:
+- `base_commit`, `objective_sha256`, `prompt.system_sha256`, `prompt.payload_sha256`, `prompt.context_sources`
+- `model.tag`, `model.digest`, `model.details` (family, parameter size, quantization), `model.ollama_version`
+- `inference` (`temperature`, `seed`, `num_ctx`, `num_predict`, `max_repairs`, `allow_tests`)
+- `outcome` (`status`, `patch_sha256`, `diff`, `patch_apply_ok`, `schema_attempts`, `repair_iterations`, `repair_history`, `checks`, `telemetry.tokens_per_sec`)
 
 ```sh
-ENGINEER_SEMANTIC=1 ./start-macos.command run --drain
+# Print the tamper-checked JSON manifest for a task
+python3 -m engineer manifest <TASK_ID>
+
+# Deterministically re-apply the recorded diff to base_commit and replay verification checks
+python3 -m engineer replay <TASK_ID> --mode checks
+
+# Re-run inference with identical pinned seed/temperature and check for model digest or patch drift
+python3 -m engineer replay <TASK_ID> --mode inference
 ```
 
-### Reuse a verified approach
+---
 
-After reviewing a verified patch, save a short recipe with the constraints and approach you would reuse:
+## MLE Evaluation Harness (`eval`)
+
+Evaluate one or more local Ollama models across the 7-task curated coding benchmark (`bugfix-pricing`, `algo-lower-bound`, `algo-lru-cache`, `parsing-semver`, `systems-rate-limiter`, `security-path-guard`, `multihunk-normalizer`):
 
 ```sh
-./start-macos.command save-recipe TASK_ID brief-testing 'Preserve the public API and test invalid inputs through the public entry point.'
-./start-macos.command recipes
-./start-macos.command queue my-app 'Check the new input parser' --recipe brief-testing
+# Run offline mock benchmark through the real Git, patch, and isolated unittest pipeline (no Ollama needed)
+python3 -m engineer eval --mock --out-json benchmarks/sample_report.json --out-md benchmarks/sample_leaderboard.md
+
+# Benchmark real installed Ollama models and export Markdown + JSON reports
+python3 -m engineer eval qwen3.5:9b qwen2.5-coder:7b --seed 42 --max-repairs 2 --out-md leaderboard.md
 ```
 
-The recipe keeps the source task, revision and patch checksum. Your instructions become task context when you explicitly select the recipe. The new task still needs its own checks.
+### Sample Evaluation Output (`python3 -m engineer eval --mock`)
 
-To queue an inspect-only review when a registered project advances to a new commit, run `./start-macos.command observe my-app 'Review the input parser for behavior regressions' --watch`. It records the current revision on first launch. Run `run --watch` in a separate terminal to process queued work.
+Generated directly by running the real Git snapshot, `git apply --check`, isolated `unittest`, and multi-iteration repair pipeline against deterministic mock model profiles ([benchmarks/sample_leaderboard.md](benchmarks/sample_leaderboard.md), [benchmarks/sample_report.json](benchmarks/sample_report.json)):
 
-## Talk to Engineer
+| Rank | Model | pass@1 | 1st-Try | Repair Gain | Patch Apply | Schema 1st-Try | Avg Repairs | Throughput (tok/s) | Median Latency |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | `mock-frontier-9b:q8_0` | **100.0%** (7/7) | 85.7% | +14.3% | 100.0% | 100.0% | 0.14 | 44.0 | 0.71s |
+| 2 | `mock-coder-7b:q4_K_M` | **85.7%** (6/7) | 57.1% | +28.6% | 100.0% | 100.0% | 0.43 | 65.0 | 0.70s |
+| 3 | `mock-fast-1.5b:q4_0` | **42.9%** (3/7) | 42.9% | 0.0% | 100.0% | 85.7% | 0.57 | 116.0 | 0.71s |
 
-Run `engineer ask` in Mac Terminal for a local conversation. Ask questions such as
-“What does queue mean?” or “How do I review a patch?” Use `/quit` to leave.
-For a single question, use `engineer ask 'How do I register a project?'`.
+---
 
-Open **Local Engineer Assistant** from Spotlight or run `engineer assistant` for a native
-input dialog. To speak a question, click the field and use your Mac’s configured
-Dictation shortcut. Enable Dictation in **System Settings → Keyboard** if needed.
-Wispr Flow, if you already use it, can enter text in the same field. Add `--speak`
-if you want Engineer to read its answer aloud.
+## Isolation & Security Model
 
-To ask about something on screen, select its text and press **Command+C**. Then
-choose **Ask with Clipboard** in the dialog, or run
-`engineer ask --clipboard 'Explain this in plain English'`. In a Terminal chat,
-`/clip` attaches the clipboard to your next question only. Copied text is capped
-at 6,000 characters. Questions and the selected text are sent to the local
-Ollama model. The chat doesn’t operate other apps or run commands.
+| Boundary | Enforcement Mechanism |
+|---|---|
+| **Git Repository Safety** | Read-only access to source repo (`GIT_OPTIONAL_LOCKS=0`, `core.hooksPath=/dev/null`, stripped `GIT_*` env). Staging occurs in `TemporaryDirectory` using `.git/objects/info/alternates` and validated via `git apply --cached --check`. |
+| **Edit Scope Guardrails** | Path traversal, NUL bytes, binary blobs, escaping symlinks, lockfiles/dependency manifests, and test files (unless `--allow-tests`) are blocked before staging. |
+| **Execution Sandboxing** | **Docker** (`--network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges --pids-limit=128 --memory=2g --cpus=2 --user=65534:65534`), **macOS** (`sandbox-exec` deny-default + POSIX `rlimit`), or **local-isolated** (read-only snapshot permissions, clean `HOME`/`TMPDIR`, POSIX `RLIMIT_CPU`/`RLIMIT_FSIZE`, process-group `SIGKILL` on timeout). |
+| **Network Policy** | Ollama client hardcodes `http://127.0.0.1:<port>` with redirects and proxies disabled (`NoRedirect`, `ProxyHandler({})`). |
+| **Crash & Signal Safety** | OS file lock (`flock`/`msvcrt`), SQLite WAL mode + token-fenced updates, atomic `fsync`+`os.replace` patch/manifest writes, and signal-shielded cleanup on `SIGINT`/`SIGTERM`. |
 
-The Git observer and worker are separate from chat. Use `engineer observe PROJECT
-'Review this project for regressions' --watch` and `engineer run --watch` in separate
-terminals to queue read-only project reviews as new commits appear.
+---
 
-## Manager and specialists
+## Queue Controls, Portable Checkpoints & Companion Tools
 
-Run `engineer queue iris 'Trace how Studio starts and identify any gaps in its startup tests' --mode manage --run`.
-The manager chooses up to five distinct specialists from code tracing, behavior,
-tests, interfaces and maintainability. Each receives its own question and excerpts
-from the same pinned commit. They run sequentially. Use `engineer review ID --markdown`
-for the combined report and the individual findings. Remove `--run` to leave the
-job for an existing worker. Use `--model` to select the model used by this team.
+- **Queue lifecycle**: `pause`, `resume`, `cancel`, `recover [--worker-stopped]`, `run --drain`, `run --watch`, `--depends <TASK_ID>`, `--priority N`, `--mode edit|inspect|check|manage`, `observe --watch`.
+- **Recipes & project notes**: `note <project> <label> <body>`, `save-recipe <task_id> <name> <instructions>`, `recipes`.
+- **Encrypted cross-host handoffs**: `checkpoint handoff.zip.age [--recipient PUBKEY] [--include-history]` and `restore handoff.zip.age /new/state [--identity key.txt]` using [age](https://github.com/FiloSottile/age), carrying verified patches and run manifests.
+- **Desktop helpers**: macOS menu-bar companion (`./install-mini.command`), macOS dictation dialog (`engineer assistant`), Windows stationary launcher (`start-windows.cmd install-windows`) and scheduled worker (`install-windows-worker.ps1`).
 
-This is a read-only team. It can report findings and suggest next steps. Submit a
-separate edit task for a proposed patch. If interrupted, the standard recover
-command restarts the task; the report shows progress until that restart.
+---
 
-### Engineer Mini and conversation memory
+## Development & Verification
 
-Open **Engineer Mini** from your Applications folder. Click the floating button at the
-bottom-right of the screen to open the chat. Click again to tuck it away. The button
-stays above ordinary windows while the Mini runs. The chat field supports your
-existing Mac Dictation shortcut. Select **Attach copied text** to include your
-clipboard with the next chat question. Use **Quit Mini** to remove the button.
+```sh
+ruff check engineer tests
+mypy
+pytest -v
+```
 
-Use **Tasks** from the chat footer to add a Git project, choose a task type and
-queue a written objective. Select a recent task and click **Run task** to start
-it. The report shows findings, test output when configured, and the patch path
-when the task produced one. Configure project checks with `engineer register`.
-
-`engineer history` shows the latest 16 saved exchanges, shared by Terminal and both
-Mac interfaces. Each new answer receives the last three exchanges as context.
-The model can change while keeping the same history. `engineer clear` clears the
-conversation without changing project notes, task reports or recipes.
-
-For cross-device history, install the same Engineer version on each device and
-point `engineer memory-folder PATH` at each device's local copy of one private
-synced folder. History is plain JSON in that folder. It syncs when the folder
-provider syncs, and a clear marker hides earlier turns even if they arrive late.
-Raw clipboard attachments are not saved separately; answers and questions can
-still include details from them.
-
-The source build includes native macOS icons for each task state. To use custom artwork
-for a local install, place PNGs named `asleep`, `thinking`, `reading`, `typing`,
-`planning`, `celebrating`, and `concerned` under `mac/snoopy/` before running
-`install-mini.command`. Animations use the display's frame timing and respect macOS
-Reduce Motion. Right-click to quit.
+CI runs all checks (`ruff`, strict `mypy`, `pytest`, stdlib-only import verification, and `engineer eval --mock`) on every push and pull request across Python 3.11 and 3.12 via [.github/workflows/ci.yml](.github/workflows/ci.yml).

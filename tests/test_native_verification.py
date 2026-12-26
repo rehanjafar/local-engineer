@@ -1,10 +1,10 @@
 """Exercise the native macOS verifier with an actual subprocess."""
 
 import json
-from pathlib import Path
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 
 from engineer import macos, repo, worker
 

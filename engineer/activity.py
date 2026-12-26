@@ -1,12 +1,15 @@
 """Read a coarse task state for the desktop companion without opening task content."""
+
+from __future__ import annotations
+
 import sqlite3
-from contextlib import closing
 import time
+from contextlib import closing
 
 from .store import home
 
 
-def current():
+def current() -> str:
     path = home() / "state.sqlite3"
     if not path.is_file():
         return "idle"
@@ -23,9 +26,14 @@ def current():
         return "idle"
     mode, status, updated, phase = row
     if status == "running":
-        return phase if phase in {"checking", "coding"} else {
-            "check": "checking", "inspect": "searching", "edit": "coding", "manage": "planning",
-        }.get(mode, "thinking")
-    if time.time() - updated > 12:
+        if phase in {"checking", "coding"}:
+            return str(phase)
+        return {
+            "check": "checking",
+            "inspect": "searching",
+            "edit": "coding",
+            "manage": "planning",
+        }.get(str(mode), "thinking")
+    if time.time() - float(updated) > 12:
         return "idle"
     return "failed" if status in {"blocked", "failed"} else "done"

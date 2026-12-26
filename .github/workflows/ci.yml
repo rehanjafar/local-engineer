@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches: ["main", "hardening/**"]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Python ${{ matrix.python-version }} (ruff · mypy · pytest · eval)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Verify zero runtime dependencies (stdlib-only import)
+        run: |
+          python -B -c "
+          import tomllib, engineer
+          from engineer import checks, evaluate, manifest, models, repo, store, worker
+          cfg = tomllib.loads(open('pyproject.toml', 'rb').read().decode())
+          assert cfg['project']['dependencies'] == [], cfg['project']['dependencies']
+          print('Stdlib-only runtime verified.')
+          "
+
+      - name: Install package and dev tooling (pytest, mypy, ruff)
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+
+      - name: Lint with ruff
+        run: ruff check engineer tests
+
+      - name: Type-check with mypy (strict)
+        run: mypy
+
+      - name: Run full pytest suite
+        run: pytest -v
+
+      - name: Verify offline MLE evaluation harness (--mock)
+        run: python -B -m engineer eval --mock --format markdown

@@ -1,9 +1,9 @@
 """Patch generation must not inherit line endings or Git configuration from the host."""
 
-from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from pathlib import Path
 
 from engineer import repo
 
