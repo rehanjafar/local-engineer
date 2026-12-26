@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory
 from typing import Any
 from uuid import uuid4
 
-from . import checks, manager, models, repo
+from . import checks, manager, manifest, models, repo
 from .store import Store
 
 DEFAULT_MAX_REPAIRS = 2
@@ -291,14 +291,36 @@ def _run_locked(
     result: dict[str, Any] = {}
     telemetry_samples: list[dict[str, Any]] = []
     status = "blocked"
+    base = str(task["base"])
+    focus_list: list[str] = []
+    system_prompt: str | None = None
+    initial_payload: dict[str, Any] | None = None
+    retrieval_method: str | None = None
+    context_sources: list[str] = []
+    model_tag: str | None = None
+    model_digest: str | None = None
+    model_details: dict[str, Any] = {}
+    ollama_ver: str | None = None
+    check_backend: str | None = None
+    patch_file_name: str | None = None
+    final_patch_bytes: bytes | None = None
+    edited_files: list[str] = []
+    final_patch_apply_ok: bool | None = None
+    final_schema_attempts: int | None = None
+    final_repair_iterations: int | None = None
+    final_repair_history: list[dict[str, Any]] = []
+    final_verification: dict[str, Any] | None = None
+    repair_budget = _max_repairs(max_repairs)
     try:
         project = store.project(task["project"])
+        check_backend = project["image"]
         if not project["path"]:
             raise ValueError("Reconnect this project with register before running imported tasks")
         root = Path(project["path"])
         base = task["base"]
         if len(base) not in {40, 64} or any(c not in "0123456789abcdef" for c in base):
             raise ValueError("Invalid pinned Git revision")
+        focus_list = json.loads(task["focus"])
         names = repo.snapshot(root, base)
         contracts = json.loads(project["checks"])
         if task["mode"] == "check":
@@ -306,6 +328,7 @@ def _run_locked(
                 outcome = checks.verify(
                     root, base, {}, contracts, project["image"], Path(temp), timeout=check_timeout
                 )
+            final_verification = outcome
             result = {"verification": outcome}
             status = {"passed": "verified", "failed": "failed"}.get(outcome["status"], "blocked")
             if status == "blocked":
@@ -315,7 +338,12 @@ def _run_locked(
         elif task["mode"] == "manage":
             rows = loader()
             choice = models.select(rows, task["model"])
-            result.update(model=choice, model_digest=rows[choice].get("digest"))
+            model_tag = choice
+            model_digest = rows[choice].get("digest")
+            if loader is models.installed:
+                ollama_ver = models.server_version()
+                model_details = models.model_info(choice)
+            result.update(model=choice, model_digest=model_digest)
             notes = store.notes(task["project"])
             note_context = {key: notes[key][:500] for key in list(notes)[:5]}
 
@@ -328,7 +356,7 @@ def _run_locked(
                 root,
                 base,
                 task["objective"],
-                json.loads(task["focus"]),
+                focus_list,
                 names,
                 note_context,
                 choice,
@@ -339,7 +367,12 @@ def _run_locked(
         else:
             rows = loader()
             choice = models.select(rows, task["model"])
-            result.update(model=choice, model_digest=rows[choice].get("digest"))
+            model_tag = choice
+            model_digest = rows[choice].get("digest")
+            if loader is models.installed:
+                ollama_ver = models.server_version()
+                model_details = models.model_info(choice)
+            result.update(model=choice, model_digest=model_digest)
             guidance = ("AGENTS.md", "README.md", "CONTRIBUTING.md")
             ranker = (
                 models.rank
@@ -347,9 +380,11 @@ def _run_locked(
                 else None
             )
             context = repo.context(
-                root, base, names, task["objective"], json.loads(task["focus"]), guidance, ranker
+                root, base, names, task["objective"], focus_list, guidance, ranker
             )
-            result.update(retrieval=context["retrieval"], context_sources=list(context["sources"]))
+            retrieval_method = context["retrieval"]
+            context_sources = list(context["sources"])
+            result.update(retrieval=retrieval_method, context_sources=context_sources)
             notes = store.notes(task["project"])
             payload: dict[str, Any] = {
                 "mode": task["mode"],
@@ -357,8 +392,10 @@ def _run_locked(
                 "repository": context,
                 "notes": {key: notes[key][:500] for key in list(notes)[:5]},
             }
+            initial_payload = dict(payload)
             inspecting = task["mode"] == "inspect"
             system = INSPECT_SYSTEM if inspecting else SYSTEM
+            system_prompt = system
             schema = INSPECT_SCHEMA if inspecting else EDIT_SCHEMA
             edits: dict[str, str] = {}
             patch: bytes = b""
@@ -410,6 +447,8 @@ def _run_locked(
 
             result["summary"] = summary[:6000]
             result["schema_attempts"] = schema_attempts
+            final_schema_attempts = schema_attempts
+            final_repair_history = repair_history
             if inspecting:
                 status = "completed"
             elif not edits:
@@ -425,7 +464,6 @@ def _run_locked(
                     root, base, edits, contracts, project["image"], timeout=check_timeout
                 )
                 patch_apply_ok = True
-                repair_budget = _max_repairs(max_repairs)
                 repair_iterations = 0
                 first_verification = verification
 
@@ -519,10 +557,17 @@ def _run_locked(
 
                 artifact = store.home / "patches" / f'{task["id"]}-{task["token"]}.patch'
                 _atomic_write_bytes(artifact, patch)
+                patch_file_name = artifact.name
+                final_patch_bytes = patch
+                edited_files = sorted(edits)
+                final_patch_apply_ok = patch_apply_ok
+                final_repair_iterations = repair_iterations
+                final_repair_history = repair_history
+                final_verification = verification
                 result.update(
                     patch=artifact.name,
                     sha256=repo.digest(patch),
-                    files=sorted(edits),
+                    files=edited_files,
                     patch_apply_ok=patch_apply_ok,
                     repair_iterations=repair_iterations,
                     verification=verification,
@@ -542,9 +587,47 @@ def _run_locked(
         status = "failed"
         result["error"] = f"{type(exc).__name__}: {exc}"
     result.pop("phase", None)
-    if telemetry_samples:
-        result["telemetry"] = _aggregate_telemetry(telemetry_samples)
-    result["seconds"] = round(time.monotonic() - started, 2)
+    aggregated_telemetry = _aggregate_telemetry(telemetry_samples)
+    if aggregated_telemetry:
+        result["telemetry"] = aggregated_telemetry
+    elapsed = round(time.monotonic() - started, 2)
+    result["seconds"] = elapsed
+    run_manifest = manifest.build_manifest(
+        task=task,
+        base_commit=base,
+        focus=focus_list,
+        system_prompt=system_prompt,
+        payload=initial_payload,
+        retrieval=retrieval_method,
+        context_sources=context_sources,
+        model_tag=model_tag,
+        model_digest=model_digest,
+        model_details=model_details,
+        ollama_version=ollama_ver,
+        temperature=temperature,
+        seed=seed,
+        num_ctx=models.DEFAULT_NUM_CTX,
+        num_predict=models.DEFAULT_NUM_PREDICT,
+        max_repairs=repair_budget,
+        allow_tests=allow_tests,
+        check_backend=check_backend,
+        status=status,
+        patch_file=patch_file_name,
+        patch_bytes=final_patch_bytes,
+        files=edited_files,
+        patch_apply_ok=final_patch_apply_ok,
+        schema_attempts=final_schema_attempts,
+        repair_iterations=final_repair_iterations,
+        repair_history=final_repair_history,
+        verification=final_verification,
+        telemetry=aggregated_telemetry,
+        seconds=elapsed,
+        error=result.get("error"),
+    )
+    manifest_name = f'{task["id"]}-{task["token"]}.manifest.json'
+    _, manifest_sha = manifest.save_manifest(store.home, manifest_name, run_manifest)
+    result["manifest"] = manifest_name
+    result["manifest_sha256"] = manifest_sha
     with _shield_signals():
         store.finish(task, status, result)
     return {"id": task["id"], "status": status, **result}

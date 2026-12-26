@@ -12,7 +12,20 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from . import activity, assistant, checks, evaluate, macos, memory, models, portable, repo, worker, workflows
+from . import (
+    activity,
+    assistant,
+    checks,
+    evaluate,
+    macos,
+    manifest,
+    memory,
+    models,
+    portable,
+    repo,
+    worker,
+    workflows,
+)
 from .store import Store, WorkerBusy, home
 
 
@@ -103,6 +116,22 @@ def parser() -> argparse.ArgumentParser:
         command.add_argument("id", nargs="?" if name == "status" else None)
         if name == "review":
             command.add_argument("--markdown", action="store_true")
+    show_manifest = sub.add_parser("manifest", help="Print the verified deterministic run manifest for a task")
+    show_manifest.add_argument("id")
+    show_manifest.add_argument("--path", action="store_true", help="Print only the manifest file path")
+    replay_cmd = sub.add_parser(
+        "replay",
+        help="Deterministically replay checks or inference from a recorded task ID or manifest file",
+    )
+    replay_cmd.add_argument("target", help="Task ID or path to a .manifest.json file")
+    replay_cmd.add_argument(
+        "--mode",
+        choices=["checks", "inference"],
+        default="checks",
+        help="Replay recorded patch checks (default) or re-run inference with pinned parameters",
+    )
+    replay_cmd.add_argument("--repo", type=Path, help="Override repository path for standalone manifest files")
+    replay_cmd.add_argument("--check-timeout", type=float, default=None, help="Per-check timeout in seconds")
     for name, description in (
         ("pause", "Keep a queued job from starting"),
         ("resume", "Put a paused job back into the queue"),
@@ -381,6 +410,75 @@ def main(argv: Sequence[str] | None = None) -> int:
                 return exit_code if run_result or args.drain else 1
             if not run_result:
                 time.sleep(3)
+    elif command == "manifest":
+        rows = store.tasks(args.id)
+        if not rows or not rows[0]["result"]:
+            raise ValueError("Task has no completed run manifest")
+        task_result = json.loads(rows[0]["result"])
+        mname = task_result.get("manifest")
+        if not mname:
+            raise ValueError("Task does not have a recorded run manifest")
+        mpath = store.home / "manifests" / mname
+        data = manifest.load_manifest(mpath, expected_sha256=task_result.get("manifest_sha256"))
+        if args.path:
+            print(mpath)
+        else:
+            emit(data)
+    elif command == "replay":
+        candidate_path = Path(args.target)
+        replay_contracts: list[list[str]] = []
+        replay_backend: str | None = None
+        repo_path: Path | None = args.repo
+        if candidate_path.is_file():
+            loaded_manifest = manifest.load_manifest(candidate_path)
+            project_name = loaded_manifest.get("project")
+            if isinstance(project_name, str):
+                try:
+                    proj = store.project(project_name)
+                    replay_contracts = json.loads(proj["checks"])
+                    replay_backend = proj["image"]
+                    if repo_path is None and proj["path"]:
+                        repo_path = Path(proj["path"])
+                except ValueError:
+                    pass
+        else:
+            rows = store.tasks(args.target)
+            if not rows or not rows[0]["result"]:
+                raise ValueError(f"Unknown task or manifest file: {args.target}")
+            task_result = json.loads(rows[0]["result"])
+            mname = task_result.get("manifest")
+            if not mname:
+                raise ValueError(f"Task {args.target} has no recorded run manifest")
+            loaded_manifest = manifest.load_manifest(
+                store.home / "manifests" / mname,
+                expected_sha256=task_result.get("manifest_sha256"),
+            )
+            proj = store.project(rows[0]["project"])
+            replay_contracts = json.loads(proj["checks"])
+            replay_backend = proj["image"]
+            if repo_path is None and proj["path"]:
+                repo_path = Path(proj["path"])
+        if repo_path is None:
+            raise ValueError("Specify --repo PATH or register the project before replaying")
+        if args.mode == "checks":
+            replay_result = manifest.replay_checks(
+                loaded_manifest,
+                repo_path,
+                contracts=replay_contracts,
+                backend=replay_backend,
+                timeout=args.check_timeout,
+            )
+            emit(replay_result)
+            return 0 if replay_result["deterministic_match"] else 1
+        replay_result = manifest.replay_inference(
+            loaded_manifest,
+            repo_path,
+            contracts=replay_contracts,
+            backend=replay_backend,
+            timeout=args.check_timeout,
+        )
+        emit(replay_result)
+        return 0 if replay_result["patch_exact_match"] else 1
     elif command in {"status", "review"}:
         rows = store.tasks(args.id)
         for row in rows:

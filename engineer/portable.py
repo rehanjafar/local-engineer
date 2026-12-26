@@ -69,6 +69,7 @@ def export(
                 (json.dumps({"error": "Interrupted by handoff; requeue to rerun"}),),
             )
             patches: list[Path] = []
+            manifests: list[Path] = []
             for (raw,) in backup.execute("SELECT result FROM tasks WHERE result IS NOT NULL"):
                 value = json.loads(raw)
                 if "patch" in value:
@@ -79,7 +80,20 @@ def export(
                     if file_digest(patch) != value["sha256"]:
                         raise ValueError(f"Patch checksum changed: {name}")
                     patches.append(patch)
-        files: dict[str, Path] = {"state.sqlite3": db_path, **{f"patches/{p.name}": p for p in patches}}
+                if "manifest" in value:
+                    mname = value["manifest"]
+                    if not re.fullmatch(r"[0-9a-f]{12}-[0-9a-f]{32}\.manifest\.json", mname):
+                        raise ValueError("Invalid manifest reference")
+                    mpath = store.home / "manifests" / mname
+                    if mpath.is_file():
+                        if value.get("manifest_sha256") and file_digest(mpath) != value["manifest_sha256"]:
+                            raise ValueError(f"Manifest checksum changed: {mname}")
+                        manifests.append(mpath)
+        files: dict[str, Path] = {
+            "state.sqlite3": db_path,
+            **{f"patches/{p.name}": p for p in patches},
+            **{f"manifests/{m.name}": m for m in manifests},
+        }
         if include_history:
             directory = Path(temp) / "chat-v1"
             directory.mkdir()
@@ -169,6 +183,7 @@ def restore(source: Path, destination: Path, *, identity: Path | None = None) ->
                 supported = (
                     name == "state.sqlite3"
                     or bool(re.fullmatch(r"patches/[0-9a-f]{12}-[0-9a-f]{32}\.patch", name))
+                    or bool(re.fullmatch(r"manifests/[0-9a-f]{12}-[0-9a-f]{32}\.manifest\.json", name))
                     or (version == 2 and bool(re.fullmatch(MEMORY_FILE, name)))
                 )
                 if not supported:
