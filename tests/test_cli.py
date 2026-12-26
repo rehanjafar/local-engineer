@@ -1,16 +1,15 @@
 """Exercise the public CLI against real Git/SQLite and a local Ollama HTTP fixture."""
 
-from contextlib import contextmanager
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import threading
 import unittest
-
+from contextlib import contextmanager, suppress
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 TOOLKIT = Path(__file__).resolve().parents[1]
 MODEL = "fixture:latest"
@@ -33,10 +32,9 @@ def local_model(respond):
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(content)))
             self.end_headers()
-            try:
+            # Some worker lifecycle tests intentionally disconnect mid-request.
+            with suppress(BrokenPipeError, ConnectionResetError):
                 self.wfile.write(content)
-            except (BrokenPipeError, ConnectionResetError):
-                pass  # Some worker lifecycle tests intentionally disconnect mid-request.
 
         do_GET = do_POST = handle_request
 

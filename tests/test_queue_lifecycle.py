@@ -1,6 +1,5 @@
 """CLI-level queue and recovery tests; never uses the user's state or repositories."""
 
-from contextlib import contextmanager
 import json
 import os
 import signal
@@ -9,6 +8,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 
 from test_cli import local_model
