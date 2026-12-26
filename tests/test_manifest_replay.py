@@ -81,7 +81,7 @@ class TestManifestAndReplay(unittest.TestCase):
 
             mpath = store.home / "manifests" / result["manifest"]
             loaded = manifest.load_manifest(mpath, expected_sha256=result["manifest_sha256"])
-            self.assertEqual(loaded["schema_version"], 1)
+            self.assertEqual(loaded["schema_version"], manifest.MANIFEST_SCHEMA_VERSION)
             self.assertEqual(loaded["base_commit"], base)
             self.assertEqual(loaded["model"]["tag"], "qwen3.5:9b")
             self.assertEqual(loaded["model"]["digest"], "sha256:deadbeef")
@@ -93,6 +93,15 @@ class TestManifestAndReplay(unittest.TestCase):
             self.assertEqual(loaded["outcome"]["checks"]["baseline_exits"], [1])
             self.assertEqual(loaded["outcome"]["checks"]["candidate_exits"], [0])
             self.assertEqual(loaded["outcome"]["telemetry"]["tokens_per_sec"], 40.0)
+            self.assertIn("trajectory", loaded)
+            self.assertEqual(len(loaded["trajectory"]["attempts"]), 1)
+
+            # Ensure v1 manifests remain backward-compatible with load_manifest.
+            v1_path = tmp_path / "legacy.manifest.json"
+            v1_copy = {**loaded, "schema_version": 1}
+            v1_copy.pop("trajectory", None)
+            v1_path.write_text(json.dumps(v1_copy), encoding="utf-8")
+            self.assertEqual(manifest.load_manifest(v1_path)["schema_version"], 1)
 
             (project / "calc.py").write_text("# dirty working tree\n", encoding="utf-8")
             replay = manifest.replay_checks(

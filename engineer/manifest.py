@@ -15,7 +15,8 @@ from uuid import uuid4
 
 from . import checks, models, repo
 
-MANIFEST_SCHEMA_VERSION = 1
+MANIFEST_SCHEMA_VERSION = 2
+SUPPORTED_SCHEMA_VERSIONS = frozenset({1, 2})
 
 
 def canonical_hash(value: Any) -> str:
@@ -55,6 +56,7 @@ def build_manifest(
     telemetry: Mapping[str, Any] | None,
     seconds: float,
     error: str | None = None,
+    trajectory: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     diff_text = patch_bytes.decode("utf-8", errors="replace") if patch_bytes is not None else None
     patch_sha256 = repo.digest(patch_bytes) if patch_bytes is not None else None
@@ -118,6 +120,7 @@ def build_manifest(
             "seconds": seconds,
             "error": error,
         },
+        **({"trajectory": dict(trajectory)} if trajectory is not None else {}),
     }
 
 
@@ -145,7 +148,7 @@ def load_manifest(path: Path, expected_sha256: str | None = None) -> dict[str, A
     if expected_sha256 is not None and actual_sha != expected_sha256:
         raise ValueError(f"Manifest checksum mismatch: {path.name}")
     parsed = json.loads(raw.decode("utf-8"))
-    if not isinstance(parsed, dict) or parsed.get("schema_version") != MANIFEST_SCHEMA_VERSION:
+    if not isinstance(parsed, dict) or parsed.get("schema_version") not in SUPPORTED_SCHEMA_VERSIONS:
         raise ValueError(f"Unsupported or invalid run manifest: {path}")
     return parsed
 

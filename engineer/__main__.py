@@ -16,6 +16,7 @@ from . import (
     activity,
     assistant,
     checks,
+    dataset,
     evaluate,
     macos,
     manifest,
@@ -52,15 +53,19 @@ def parser() -> argparse.ArgumentParser:
     bench = sub.add_parser(
         "eval",
         aliases=["model-eval"],
-        help="Evaluate local models across the curated coding suite and emit a Markdown/JSON leaderboard",
+        help="Evaluate local models across the 20-task stratified suite and emit Markdown/JSON leaderboards or ablations",
     )
     bench.add_argument("models", nargs="*", help="Installed Ollama model tags (or omit with --mock)")
     bench.add_argument("--mock", action="store_true", help="Run deterministic offline mock profiles through the real Git/check pipeline")
+    bench.add_argument("--split", choices=["all", "dev", "heldout-test"], default="all", help="Benchmark split (default: all; ablation defaults to heldout-test)")
+    bench.add_argument("--category", action="append", choices=list(evaluate.CATEGORIES), help="Filter by benchmark category")
     bench.add_argument("--fixture", action="append", choices=[fixture["name"] for fixture in evaluate.SUITE], help="Filter to specific task(s)")
+    bench.add_argument("--ablation", action="store_true", help="Run 3-arm ablation (Base 0-repair vs Base + Repair vs LoRA + Repair)")
+    bench.add_argument("--finetuned-model", help="Fine-tuned Ollama model tag for the 3rd ablation arm")
     bench.add_argument("--backend", default="local", help="Check backend: local (default), macos, or a Docker image")
     bench.add_argument("--format", choices=["markdown", "json"], default="markdown", dest="output_format")
     bench.add_argument("--out-json", type=Path, help="Write full structured JSON benchmark report to this path")
-    bench.add_argument("--out-md", type=Path, help="Write Markdown leaderboard table to this path")
+    bench.add_argument("--out-md", type=Path, help="Write Markdown leaderboard or ablation report to this path")
     bench.add_argument("--max-repairs", type=int, default=worker.DEFAULT_MAX_REPAIRS)
     bench.add_argument("--temperature", type=float, default=models.DEFAULT_TEMPERATURE)
     bench.add_argument("--seed", type=int, default=models.DEFAULT_SEED)
@@ -145,6 +150,24 @@ def parser() -> argparse.ArgumentParser:
     )
     replay_cmd.add_argument("--repo", type=Path, help="Override repository path for standalone manifest files")
     replay_cmd.add_argument("--check-timeout", type=float, default=None, help="Per-check timeout in seconds")
+    ds = sub.add_parser("dataset", help="Build leakage-checked SFT/DPO datasets from verified run manifests")
+    ds_sub = ds.add_subparsers(dest="dataset_command", required=True)
+    ds_build = ds_sub.add_parser("build", help="Export sft.jsonl, dpo.jsonl, and dataset_card.json")
+    ds_build.add_argument("--out", type=Path, required=True, help="Output directory for JSONL and dataset_card.json")
+    ds_build.add_argument(
+        "--manifests",
+        type=Path,
+        action="append",
+        default=[],
+        help="Additional manifest directory to scan (repeatable)",
+    )
+    ds_build.add_argument("--state", type=Path, help="Override ENGINEER_HOME state directory to scan")
+    ds_build.add_argument("--exclude-id", action="append", default=[], help="Extra task IDs to exclude")
+    ds_build.add_argument(
+        "--include-v1-fallback",
+        action="store_true",
+        help="Allow v1 manifests without stored prompts to emit minimal SFT fallback records",
+    )
     for name, description in (
         ("pause", "Keep a queued job from starting"),
         ("resume", "Put a paused job back into the queue"),
@@ -250,23 +273,49 @@ def main(argv: Sequence[str] | None = None) -> int:
         assistant.window(read_aloud=args.speak, model=args.model)
         return 0
     if command in {"eval", "model-eval"}:
-        selected = (
-            [f for f in evaluate.SUITE if f["name"] in set(args.fixture)]
-            if args.fixture
-            else evaluate.SUITE
-        )
         eval_backend = evaluate.resolve_backend(args.backend)
-        report = evaluate.run_benchmark(
-            args.models,
-            fixtures=selected,
-            backend=eval_backend,
-            max_repairs=args.max_repairs,
-            temperature=args.temperature,
-            seed=args.seed,
-            mock=args.mock,
-            timeout=args.check_timeout,
-        )
-        markdown_table = evaluate.render_markdown(report)
+        if args.ablation:
+            effective_split = "heldout-test" if args.split == "all" and not args.fixture else args.split
+            selected = evaluate.select_fixtures(
+                split=effective_split,
+                categories=args.category,
+                names=args.fixture,
+            )
+            base_tag = args.models[0] if args.models else None
+            ft_tag = args.finetuned_model or (args.models[1] if len(args.models) > 1 else None)
+            report = evaluate.run_ablation(
+                base_model=base_tag,
+                finetuned_model=ft_tag,
+                fixtures=selected,
+                split=effective_split,
+                backend=eval_backend,
+                max_repairs=args.max_repairs,
+                temperature=args.temperature,
+                seed=args.seed,
+                mock=args.mock,
+                timeout=args.check_timeout,
+            )
+            markdown_table = evaluate.render_ablation_markdown(report)
+            passed_any = any(arm["passed"] > 0 for arm in report["arms"])
+        else:
+            selected = evaluate.select_fixtures(
+                split=args.split,
+                categories=args.category,
+                names=args.fixture,
+            )
+            report = evaluate.run_benchmark(
+                args.models,
+                fixtures=selected,
+                split=args.split,
+                backend=eval_backend,
+                max_repairs=args.max_repairs,
+                temperature=args.temperature,
+                seed=args.seed,
+                mock=args.mock,
+                timeout=args.check_timeout,
+            )
+            markdown_table = evaluate.render_markdown(report)
+            passed_any = any(row["passed"] > 0 for row in report["leaderboard"])
         if args.out_json:
             args.out_json.parent.mkdir(parents=True, exist_ok=True)
             args.out_json.write_text(json.dumps(report, indent=2, ensure_ascii=True) + "\n", encoding="utf-8")
@@ -277,11 +326,22 @@ def main(argv: Sequence[str] | None = None) -> int:
             emit(report)
         else:
             print(markdown_table, end="", flush=True)
-        return 0 if any(row["passed"] > 0 for row in report["leaderboard"]) else 1
+        return 0 if passed_any else 1
     if command == "model-smoke":
         results = models.smoke(args.models)
         emit(results)
         return int(any(row["status"] != "passed" for row in results))
+    if command == "dataset" and args.dataset_command == "build":
+        state_dir = args.state.resolve() if args.state else home()
+        card = dataset.build_dataset(
+            args.out,
+            manifests_dirs=args.manifests,
+            store_dir=state_dir,
+            extra_excluded_ids=args.exclude_id,
+            include_v1_fallback=args.include_v1_fallback,
+        )
+        emit(card)
+        return 0
     if command == "doctor":
         doctor()
         return 0

@@ -1,0 +1,36 @@
+# Apple Silicon M3 Pro (18 GB Unified Memory) QLoRA SFT configuration for Local Engineer
+# Peak memory budget: ~8.2 GB (leaves >5 GB Metal headroom under the ~13.5 GB macOS wired cap)
+
+model: "Qwen/Qwen2.5-Coder-7B-Instruct-4bit"
+fallback_model: "Qwen/Qwen2.5-Coder-3B-Instruct-4bit"
+ollama_base_tag: "qwen2.5-coder:7b"
+
+fine_tune_type: "lora"
+num_layers: 16
+lora_parameters:
+  rank: 8
+  alpha: 16.0
+  dropout: 0.05
+  scale: 2.0
+
+batch_size: 1
+grad_accumulation_steps: 8
+max_seq_length: 2048
+grad_checkpoint: true
+mask_prompt: true
+
+iters: 300
+learning_rate: 1.0e-4
+lr_schedule:
+  name: "cosine_decay"
+  warmup: 30
+  warmup_init: 1.0e-6
+
+val_batches: 25
+steps_per_eval: 25
+steps_per_report: 10
+save_every: 50
+seed: 42
+
+unified_memory_gb: 18.0
+memory_budget_gb: 12.0
